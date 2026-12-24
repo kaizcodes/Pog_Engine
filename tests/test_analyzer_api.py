@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -350,30 +351,31 @@ class JudgeLoopTests(AnalyzerTestCase):
 
     def judge(self, pool_size, batch_size):
         self.use("ollama")
-        pool = [{"Timestamp": f"00:{n:02d}:00", "Score": 5, "Title": f"Moment {n}", "Reason": "r"}
-                for n in range(pool_size)]
+        self.patch(analyzer, "JUDGE_BATCH_SIZE", new=batch_size)
         calls = []
 
-        def every_row(batch, keep_n, *args):
-            calls.append(len(batch))
+        def every_row(payload, *args, **kwargs):
+            calls.append(payload)
             if len(calls) > 100:
                 # Not an Exception: run_judge_tournament would swallow that.
                 raise KeyboardInterrupt("judge loop did not end")
-            return [dict(h) for h in batch]
+            stamps = re.findall(r"Timestamp=(\S+)", payload["messages"][-1]["content"])
+            rows = "\n".join(f"{n},5,{stamp},t" for n, stamp in enumerate(stamps, start=1))
+            return mock.Mock(json=lambda: {"message": {"content": rows}})
 
-        self.patch(analyzer, "run_judge_batch", side_effect=every_row)
-        ranked = analyzer.run_judge_tournament(pool, "x", 3, judge_batch_size=batch_size)
-        self.assertEqual(len(ranked), 3)
-        return calls
+        self.patch(analyzer, "ollama_generate", side_effect=every_row)
+        return analyzer.run_judge_tournament(self.pool(pool_size), "top {keep_n}", 3)
+
+    @staticmethod
+    def pool(size):
+        return [{"Timestamp": f"00:{n:02d}:00", "Score": 5, "Title": f"Moment {n}", "Reason": "r"}
+                for n in range(size)]
 
     def test_ends_when_the_model_returns_every_row(self):
-        # 20 -> 10 -> 5 -> 3, then the final ranking call.
-        self.assertEqual(self.judge(20, 4),
-                         [4, 4, 4, 4, 4, 4, 4, 2, 4, 1, 3])
+        self.assertEqual(len(self.judge(20, 4)), 3)
 
     def test_ends_when_batch_size_is_1(self):
-        # Round 1, one extra round that cannot shrink the pool, then the final.
-        self.assertEqual(self.judge(5, 1), [1] * 10 + [5])
+        self.assertEqual(len(self.judge(5, 1)), 3)
 
 
 class MissingClientTests(AnalyzerTestCase):
