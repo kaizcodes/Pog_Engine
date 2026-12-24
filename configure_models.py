@@ -79,7 +79,7 @@ JUDGE_NAMES = {"jev": "Jev", "nace": "Nace"}
 
 
 def picker_rows(backend: str, service: str) -> set[str]:
-    """The rows the boxes at the top show for the current choices."""
+    """The rows the box at the top shows for the current choices."""
     rows = {"LLM_BACKEND", "JUDGE_SERVICE"}
     if backend == "api":
         rows |= {"API_MODEL", "API_JUDGE_MODEL", "API_BASE_URL", "API_KEY"}
@@ -403,8 +403,9 @@ def run_gui() -> int:
     help_vars: dict[str, tuple[tk.StringVar, dict]] = {}  # help that follows the choice
     status_labels: dict[str, ttk.Label] = {}
     tests: dict[str, tuple] = {}  # LLM_BACKEND or JUDGE_SERVICE -> (the values tested, the problem found)
-    for stage in ("LLM backend", "API keys"):
+    for stage in ("LLM backend",):
         boxes[stage] = ttk.LabelFrame(top, text=stage, padding=(10, 4))
+        boxes[stage].pack(fill="x", pady=(0, 6))
         boxes[stage].columnconfigure(0, weight=1)
 
     def add_picker_frame(row_id: str, stage: str) -> ttk.Frame:
@@ -444,7 +445,7 @@ def run_gui() -> int:
         get_api returns (address, environment variable) of the service in use;
         check(values) tries the service out and returns the problem or None.
         """
-        frame = add_picker_frame(row_id, "API keys")
+        frame = add_picker_frame(row_id, "LLM backend")
         name_label = ttk.Label(frame, width=LABEL_WIDTH, anchor="w")
         name_label.grid(row=0, column=0, sticky="w", padx=(0, 8))
         controls = ttk.Frame(frame)
@@ -566,11 +567,6 @@ def run_gui() -> int:
         shown = picker_rows(backend, service)
         for row_id, frame in picker_frames.items():
             frame.grid() if row_id in shown else frame.grid_remove()
-        for box in boxes.values():
-            box.pack_forget()
-        boxes["LLM backend"].pack(fill="x", pady=(0, 6))
-        if shown & {"API_KEY", "SERVICE_KEY"}:
-            boxes["API keys"].pack(fill="x", pady=(0, 6))
         dark = dark_rows(backend, service, api_key, service_key, form_text("API_BASE_URL"))
         for key in row_widgets:
             set_used(key, key not in dark)

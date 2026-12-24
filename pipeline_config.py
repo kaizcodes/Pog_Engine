@@ -489,14 +489,14 @@ EDITABLE_PARAMS = [
     {"key": "LLAMA_CONTEXT_SIZE", "env": "LLAMA_CONTEXT_SIZE", "kind": "int", "stage": "LLM backend",
      "label": "Context window (LLAMA_CONTEXT_SIZE, tokens)",
      "help": "The -c value llama-server starts with, for both models."},
-    # --- API keys: the box below it, shown when a hosted service is chosen ---
+    # Bottom rows of the same box, shown when a hosted service is chosen.
     {"key": "API_BASE_URL", "env": "HIGHLIGHT_API_BASE_URL", "kind": "text", "suggestions": {
         "https://api.openai.com/v1": "gpt-6-luna",
         "https://api.anthropic.com/v1": "claude-haiku-5-5",
-        "https://openrouter.ai/api/v1": "openai/gpt-6-luna"}, "stage": "API keys",
+        "https://openrouter.ai/api/v1": "openai/gpt-6-luna"}, "stage": "LLM backend",
      "label": "LLM address (API_BASE_URL)",
      "help": "Pick OpenAI, Claude or OpenRouter, or type the address of any OpenAI-compatible provider."},
-    {"key": "NACE_PLAN", "env": "HIGHLIGHT_NACE_PLAN", "kind": "choice", "choices": ["free", "paid"], "stage": "API keys",
+    {"key": "NACE_PLAN", "env": "HIGHLIGHT_NACE_PLAN", "kind": "choice", "choices": ["free", "paid"], "stage": "LLM backend",
      "label": "Nace plan (NACE_PLAN)",
      "help": "free = up to 120 requests a minute. paid = up to 1200; your account is paid after its first top-up."},
     # --- Hosted extras: in the list, shown while the api backend is chosen ---
