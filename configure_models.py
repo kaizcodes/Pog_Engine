@@ -105,13 +105,13 @@ def dark_rows(backend: str, service: str, api_key: bool, service_key: bool, addr
     dark = {}
     if backend == "api":
         if not api_key:
-            dark.update(dict.fromkeys(("API_MODEL", "API_JUDGE_MODEL"), "Save the LLM API key below to choose a model."))
+            dark.update(dict.fromkeys(("API_MODEL", "API_JUDGE_MODEL"), "Save the LLM API key above to choose a model."))
         if "//api.anthropic.com" in address:
             dark["API_REASONING_EFFORT"] = "Not used with Claude, which decides itself how much to think."
         if "//api.openai.com" not in address:
             dark["API_FLEX"] = "Only OpenAI has this."
     if service in JUDGE_NAMES and not service_key:
-        dark[f"{service.upper()}_MODEL"] = f"Save the {JUDGE_NAMES[service]} API key below to choose a model."
+        dark[f"{service.upper()}_MODEL"] = f"Save the {JUDGE_NAMES[service]} API key above to choose a model."
     return dark
 
 

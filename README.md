@@ -102,7 +102,7 @@ Transcription and emotion scoring still run on your PC. Only the LLM stages use 
 
 1. Get an API key from your provider and set a spending limit there
 2. Launch **ConfigurePogEngine.bat**
-3. In the **LLM backend** box, choose `api`. The address and key rows appear at the bottom of the box
+3. In the **LLM backend** box, choose `api`. The address and key rows appear
 4. Pick or type the address, paste your key and click **Save key**
 5. The model boxes unlock. Type the model you want, or keep the suggested one
 6. Click **Test**. It sends each model one tiny question, so you know the key and model work before a long run
@@ -140,7 +140,7 @@ Claude's address gives no cached price, and Claude bills its thinking as output.
 
 1. Launch **ConfigurePogEngine.bat**
 2. In the **LLM backend** box, set **Judge** to `jev` or `nace`
-3. At the bottom of the box, paste your key and click **Save key**. The judge model unlocks, already set to the newest one. You can type another. Click **Test** to try it
+3. Paste your key and click **Save key**. The judge model unlocks, already set to the newest one. You can type another. Click **Test** to try it
 4. For Nace, set the plan to `free` or `paid`. This keeps requests inside your account's rate limit
 5. Click **Save to pipeline_config.py**
 
