@@ -185,6 +185,12 @@ class StageTest(ServiceCase):
             self.assertEqual(highlight["Score"], highlight["JudgeScore"])
             self.assertIn(highlight["Score"], range(1, 11))
 
+    def test_one_clip_per_timestamp_and_the_better_one_stays(self):
+        clips = [{"Timestamp": stamp, "Title": title, "Score": 5, "ServiceRating": rating}
+                 for stamp, title, rating in (("00:01:00", "weak", 0.2), ("00:01:00 ", "strong", 0.8),
+                                              ("00:02:00", "other", 0.5))]
+        self.assertEqual([h["Title"] for h in analyzer.rank_by_service(clips, 2)], ["strong", "other"])
+
     def test_another_model_is_asked_again(self):
         self.run_stage("verify")
         asked = len(self.sent)

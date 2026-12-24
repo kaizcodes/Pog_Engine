@@ -2269,10 +2269,13 @@ def drop_unsupported(highlights):
     return kept
 
 def rank_by_service(highlights, top_n):
-    """Best rating first; equal ratings keep the better pre-judge score."""
-    order = sorted(highlights, key=lambda h: (h["ServiceRating"], h["Score"]), reverse=True)
+    """Best rating first; equal ratings keep the better pre-judge score.
+    Of several clips at one timestamp only the best stays."""
+    best = {}
+    for h in sorted(highlights, key=lambda h: (h["ServiceRating"], h["Score"]), reverse=True):
+        best.setdefault(h["Timestamp"].strip(), h)
     final = []
-    for h in order[:top_n]:
+    for h in list(best.values())[:top_n]:
         score = min(10, max(1, round(1 + 9 * h["ServiceRating"])))
         final.append({**h, "JudgeScore": score, "Score": score})
     return final
@@ -3165,14 +3168,28 @@ def run_stage_verify(stream_folder):
         record_stage_stats(stream_folder, stage, time.time() - stage_start)
         print(f"Saved {len(verified)} candidate(s)")
 
+def run_stage_judge_service(stream_folder):
+    """The judge stage when Jev or Nace rates the clips instead of an LLM."""
+    stage = "judge"
+    with stage_log(stream_folder, stage):
+        stage_start = time.time()
+        highlights = require_checkpoint(stream_folder, STAGE_CHECKPOINT_NAMES["verify"], stage)
+        print(f"Running judge stage with {len(highlights)} candidates...")
+        rate_with_service(highlights, build_transcript_blocks_by_part(stream_folder))
+        final_highlights = rank_by_service(highlights, TOP_N)
+
+        save_checkpoint(stream_folder, STAGE_CHECKPOINT_NAMES[stage], final_highlights)
+        record_stage_stats(stream_folder, stage, time.time() - stage_start)
+        print(f"Saved {len(final_highlights)} final candidate(s)")
+
 def run_stage_judge(stream_folder):
+    if JUDGE_SERVICE:
+        return run_stage_judge_service(stream_folder)
     stage = "judge"
     with stage_log(stream_folder, stage):
         stage_start = time.time()
 
-        if JUDGE_SERVICE:
-            pass  # hosted: no local judge model to load
-        elif LLM_BACKEND == "llamacpp":
+        if LLM_BACKEND == "llamacpp":
             if not _ensure_llama_server_for_role("judge", stage):
                 sys.exit(1)
         else:
@@ -3182,19 +3199,15 @@ def run_stage_judge(stream_folder):
         highlights = require_checkpoint(stream_folder, STAGE_CHECKPOINT_NAMES["verify"], stage)
         transcript_blocks_by_part = build_transcript_blocks_by_part(stream_folder)
 
-        if JUDGE_SERVICE:
-            print(f"Running judge stage with {len(highlights)} candidates...")
-            rate_with_service(highlights, transcript_blocks_by_part)
-            ranked = rank_by_service(highlights, TOP_N)
-        else:
-            judge_pool = highlights[:JUDGE_POOL_SIZE]
-            print(f"Running judge stage with {len(judge_pool)} candidates...")
-            ranked = run_judge_tournament(
-                judge_pool,
-                JUDGE_INSTRUCTIONS,
-                TOP_N,
-                transcript_blocks_by_part=transcript_blocks_by_part,
-            )
+        judge_pool = highlights[:JUDGE_POOL_SIZE]
+        print(f"Running judge stage with {len(judge_pool)} candidates...")
+
+        ranked = run_judge_tournament(
+            judge_pool,
+            JUDGE_INSTRUCTIONS,
+            TOP_N,
+            transcript_blocks_by_part=transcript_blocks_by_part,
+        )
 
         seen = set()
         final_highlights = []
