@@ -1,10 +1,10 @@
 # Pog Engine
 
-**Pog Engine** is an AI-powered pipeline for analyzing virality in OBS or stream VODs. It transcribes your content, finds potential viral moments using **offline LLMs, speech emotion recognition, and audio analysis**, then exports ranked highlights as **DaVinci Resolve timeline markers**.
+**Pog Engine** is an AI-powered pipeline for analyzing virality in OBS or stream VODs. It transcribes your content, finds potential viral moments using **LLMs, speech emotion recognition, and audio analysis**, then exports ranked highlights as **DaVinci Resolve timeline markers**.
 
 Finish your stream, run Pog Engine, and get your best moments without scrubbing through hours of footage.
 
-**100% offline. Your data never leave your PC and cannot be used to train AI.**
+**Fully offline by default.** The optional [hosted API mode](#using-a-hosted-api-instead-of-ollama-optional) sends transcript text, generated titles and timestamps to the provider you pick, never audio or video.
 
 Built by solo content creator, for solo content creators & editors.
 
@@ -94,6 +94,37 @@ You can change the presets model I have written to use on my own machine and I k
 
 You can adjust whisper parameters if you know the parameters works for you specifically.
 
+## Using a hosted API instead of Ollama (optional)
+
+This is for you if you don't have a GPU that can handle the LLM stages. You don't need to install Ollama.
+
+Transcription and emotion scoring still run on your PC. Only the LLM stages use the API.
+
+1. Get an API key from your provider and set a spending limit there
+2. Launch **ConfigurePogEngine.bat**
+3. Set the LLM backend to `api`
+4. Enter the API address and the model
+5. Paste your key and click **Save key**
+6. Click **Save to pipeline_config.py**
+
+Example values:
+
+| Provider | Address | Model |
+|---|---|---|
+| OpenAI | `https://api.openai.com/v1` | `gpt-6-luna` |
+| OpenRouter | `https://openrouter.ai/api/v1` | `openai/gpt-6-luna` |
+
+You can set a `POG_API_KEY` environment variable instead of saving the key. If you have both, `POG_API_KEY` is used.
+
+**Cost:** about $0.10 or less for a 5-hour VOD on `gpt-6-luna` at December 2026 prices. Other models can cost a lot more. Check the current prices, and set a spending limit with your provider.
+
+**Your key:** **Save key** stores it in Windows Credential Manager. Other programs running under your Windows account could read it.
+
+**Your privacy:**
+- Transcript text, generated titles and timestamps are sent to the provider. Audio and video are never sent.
+- If your VOD has a single audio track, other people's voices can end up in the transcript, and that text is sent too.
+- Data policies differ between providers. OpenAI states that API data is not used for training by default. Free tiers and some hosts may train on your text. Read your provider's policy first.
+
 ## Updating Pog Engine:
 
 If you are on v.1, please remove everything inside of your current install of Pog Engine.
@@ -108,6 +139,9 @@ kept in `update_backup_<release>_<date>/` so you can undo by copying them back.
 Useful flags: `Update_PogEngine.bat --check-only` (just show versions),
 `--ref v2.0.1` (update to a specific release), `--yes` (skip the confirm
 prompt), `--force` (re-apply even when versions match).
+
+An older updater does not know about `llm_api.py`. If it is missing after
+you update, run `Update_PogEngine.bat --force` once.
 
 ## Companion tools (COMING SOON): 
 These are scripts that I wrote to speed up your editing process, you can buy the full pack here:

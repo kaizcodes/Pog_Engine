@@ -3,7 +3,7 @@
 Not meant to be run directly - Install_PogEngine.bat calls this after making
 sure some version of Python exists. It:
 
-  1. Checks the Pog_Engine folder for the 6 pipeline scripts, the 5 required
+  1. Checks the Pog_Engine folder for the 7 pipeline scripts, the 5 required
      files in the models folder, a whisper-cli.exe (whisper.cpp CUDA build),
      and ffmpeg/ffprobe on PATH.
   2. Patches the machine-specific path constants (WHISPER_CLI, WHISPER_MODEL,
@@ -22,7 +22,9 @@ sure some version of Python exists. It:
      ffmpeg/ffprobe directly rather than torchaudio, which is why those are
      checked separately below.
   4. Checks (does not install) Ollama and the qwen models pipeline_config.py
-     expects - installing those is left to you, same as before.
+     expects - installing those is left to you, same as before. With the
+     hosted API backend it skips Ollama and only reports whether an API key
+     was found.
 
 Safe to re-run any time - every step only fixes/installs what's actually
 missing, and re-running does not undo anything you've already fixed by hand.
@@ -195,6 +197,8 @@ REQUIRED_SCRIPTS = [
     # count_audio_streams() / make_extract_mic_bat_singletrack() in
     # OrganizeVODAndFixSRT_Emotion.py.
     "isolate_vocals.py",
+    # Client for the optional hosted API backend (LLM_BACKEND="api").
+    "llm_api.py",
 ]
 
 REQUIRED_MODEL_FILES = [
@@ -291,7 +295,7 @@ class Reporter:
 # ============================================================================
 
 def check_scripts(pog_dir: Path, reporter: Reporter) -> list[str]:
-    reporter.section("Checking for the 5 Pog_Engine scripts")
+    reporter.section(f"Checking for the {len(REQUIRED_SCRIPTS)} Pog_Engine scripts")
     missing = []
     for name in REQUIRED_SCRIPTS:
         ok = (pog_dir / name).is_file()
@@ -1305,7 +1309,8 @@ def install_dependencies(reporter: Reporter, models_dir: Path) -> None:
 
 def check_ollama(pog_dir: Path, reporter: Reporter) -> bool:
     # Backend-aware: when LLM_BACKEND is llamacpp this checks llama-server +
-    # the GGUF file and /health; otherwise the original Ollama checks.
+    # the GGUF file and /health; when it is api it only looks for a saved key;
+    # otherwise the original Ollama checks.
     backend = "ollama"
     model_name = judge_model_name = None
     cfg = None
@@ -1318,6 +1323,31 @@ def check_ollama(pog_dir: Path, reporter: Reporter) -> bool:
     except Exception as exc:
         reporter.log(f"  [WARN] couldn't read pipeline_config.py for model names: {exc}")
         cfg = None
+
+    if backend == "api":
+        # No network probe and nothing local to verify. A missing key is not a
+        # failure: the run window checks it again before Step 5.
+        reporter.section("Checking hosted API settings")
+        reporter.log("  [OK]     hosted API selected (LLM_BACKEND=api) - Ollama checks skipped")
+        reporter.status("Ollama server", "Skipped")
+        base_url = str(getattr(cfg, "API_BASE_URL", "") or "")
+        try:
+            import llm_api
+            has_key = bool(llm_api.load_key(base_url))
+        except Exception as exc:
+            reporter.log(f"  [WARN]   couldn't check for an API key: {exc}")
+            reporter.status("ollama", "API, key unknown")
+            return True
+        if has_key:
+            reporter.log("  [OK]     API key found")
+            reporter.status("ollama", "API, key found")
+        else:
+            reporter.log("  [INFO]   no API key saved yet. Add one before running Step 5:")
+            reporter.log("           open ConfigurePogEngine.bat, set the backend to api, check the")
+            reporter.log("           address and model, paste your key and click Save key.")
+            reporter.log("           Or set the POG_API_KEY environment variable.")
+            reporter.status("ollama", "API, no key yet")
+        return True
 
     if backend == "llamacpp":
         reporter.section("Checking llama.cpp llama-server + GGUFs (managed hot-swap)")
@@ -1786,6 +1816,9 @@ def run_gui(default_dir_str: str) -> int:
         "Failed": "#e05252",
         "Warn": "#e0a852",
         "Not running": "#e0a852",
+        "API, key found": "#4caf50",
+        "API, no key yet": "#e0a852",
+        "API, key unknown": "#e0a852",
     }
 
     # ---- top: folder picker -------------------------------------------------

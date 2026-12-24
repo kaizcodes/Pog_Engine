@@ -6,6 +6,7 @@ the defaults in that file; it does not install packages or run the installer.
 from __future__ import annotations
 
 import importlib
+import os
 import sys
 from pathlib import Path
 
@@ -26,6 +27,84 @@ def _apply_role_tuning(role: str, model: str, set_state_value, log) -> None:
     for key, value in tuning.items():
         set_state_value(key, value)
     log(f"Applied {role} tuning for {model}: " + ", ".join(f"{k}={v}" for k, v in tuning.items()))
+
+
+# --- Hosted API --------------------------------------------------------------
+# Window-free so tests can call these. llm_api is imported inside each one so
+# the configurator still opens for local backends if llm_api.py is missing.
+# The API key is never a setting: it goes only to llm_api's key store.
+_API_TEXT_KEYS = ("API_BASE_URL", "API_MODEL", "API_JUDGE_MODEL", "API_REASONING_EFFORT")
+_LLM_API_MISSING = "llm_api.py is missing - update or reinstall Pog_Engine."
+
+
+def api_field_problems(values: dict) -> list[str]:
+    """Reasons the form's API fields cannot be saved (empty list = fine)."""
+    problems: list[str] = []
+    for key in _API_TEXT_KEYS:
+        # The config writer puts these between quotes without escaping them.
+        text = str(values.get(key) or "")
+        if any(ch in "\"'\\()" or ch.isspace() or not ch.isprintable() for ch in text):
+            problems.append(f"{key}: remove quotes, backslashes, parentheses, spaces and control characters")
+    if str(values.get("LLM_BACKEND", "")).strip().lower() != "api":
+        return problems
+    if not str(values.get("API_MODEL") or "").strip():
+        problems.append("API_MODEL: enter a model name")
+    try:
+        import llm_api
+    except ImportError:
+        return problems + [_LLM_API_MISSING]
+    try:
+        llm_api.validate_base_url(str(values.get("API_BASE_URL") or ""))
+    except llm_api.ApiError as exc:
+        problems.append(str(exc))  # llm_api's text already names the setting
+    return problems
+
+
+def api_key_status(base_url: str) -> str:
+    """Whether a key exists for this URL's host and where from; never the key."""
+    try:
+        import llm_api
+    except ImportError:
+        return _LLM_API_MISSING
+    try:
+        url = llm_api.validate_base_url(base_url)
+        host = llm_api.host_of(url)
+        if not llm_api.load_key(url):
+            return f"No key for {host}."
+    except llm_api.ApiError as exc:
+        return str(exc)
+    if os.environ.get(llm_api.KEY_ENV, "").strip():
+        return f"Key for {host} comes from the {llm_api.KEY_ENV} environment variable."
+    return f"Key saved for {host}."
+
+
+def save_api_key(base_url: str, key: str) -> tuple[bool, str]:
+    if not key.strip():
+        return False, "Paste a key first."
+    try:
+        import llm_api
+    except ImportError:
+        return False, _LLM_API_MISSING
+    try:
+        url = llm_api.validate_base_url(base_url)
+        llm_api.save_key(url, key)
+        return True, f"API key saved for {llm_api.host_of(url)}."
+    except llm_api.ApiError as exc:
+        return False, str(exc)
+
+
+def remove_api_key(base_url: str) -> tuple[bool, str]:
+    try:
+        import llm_api
+    except ImportError:
+        return False, _LLM_API_MISSING
+    try:
+        url = llm_api.validate_base_url(base_url)
+        llm_api.delete_key(url)
+        return True, f"Removed any stored API key for {llm_api.host_of(url)}."
+    except llm_api.ApiError as exc:
+        return False, str(exc)
+
 
 def run_gui() -> int:
     import tkinter as tk
@@ -229,7 +308,7 @@ def run_gui() -> int:
         the size is unknown (Ollama down, model not pulled) or the backend
         isn't Ollama - the analyzer's stage pre-flight re-checks with live
         numbers at load time."""
-        if not model or str(getattr(cfg, "LLM_BACKEND", "ollama")).strip().lower() != "ollama":
+        if not model or str(var_state["LLM_BACKEND"].get()).strip().lower() != "ollama":
             return
         fit = cfg.model_memory_fit(model)
         if fit is None:
@@ -309,6 +388,45 @@ def run_gui() -> int:
     canvas.pack(side="left", fill="both", expand=True)
     scrollbar.pack(side="right", fill="y")
 
+    def add_api_key_row(section, row: int) -> None:
+        """The key never enters var_state, so Save cannot write it to disk."""
+        ttk.Label(section, text="API key", anchor="w").grid(
+            row=row, column=0, sticky="ew", padx=(0, 8), pady=(2, 0)
+        )
+        controls = ttk.Frame(section)
+        controls.grid(row=row, column=1, sticky="w", pady=(2, 0))
+        key_entry = ttk.Entry(controls, show="*", width=40)
+        key_entry.pack(side="left")
+        url_var = var_state["API_BASE_URL"]
+        key_status_var = tk.StringVar()
+
+        def refresh_key_status(*_args) -> None:
+            key_status_var.set(api_key_status(str(url_var.get())))
+
+        def report(ok: bool, message: str) -> None:
+            log(f"[{'OK' if ok else '!'}] {message}")
+            status_var.set(message)
+            refresh_key_status()
+            if not ok:
+                messagebox.showerror("Pog_Engine", message, parent=root)
+
+        def do_save_key() -> None:
+            ok, message = save_api_key(str(url_var.get()), key_entry.get())
+            if ok:
+                key_entry.delete(0, "end")
+            report(ok, message)
+
+        def do_remove_key() -> None:
+            report(*remove_api_key(str(url_var.get())))
+
+        ttk.Button(controls, text="Save key", command=do_save_key).pack(side="left", padx=(6, 0))
+        ttk.Button(controls, text="Remove key", command=do_remove_key).pack(side="left", padx=(6, 0))
+        key_status = ttk.Label(section, textvariable=key_status_var, foreground="#8a8a8a", wraplength=720, justify="left", anchor="w")
+        key_status.grid(row=row + 1, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        help_labels.append((section, key_status))
+        url_var.trace_add("write", refresh_key_status)
+        refresh_key_status()
+
     by_stage: dict[str, list[dict]] = {}
     for param in cfg.EDITABLE_PARAMS:
         by_stage.setdefault(param["stage"], []).append(param)
@@ -337,7 +455,7 @@ def run_gui() -> int:
                 widget = ttk.Combobox(
                     section,
                     textvariable=var_state[param["key"]],
-                    values=["ollama", "llamacpp"],
+                    values=["ollama", "llamacpp", "api"],
                     state="readonly",
                     width=14,
                 )
@@ -363,7 +481,8 @@ def run_gui() -> int:
                 widget.insert("1.0", var_state[param["key"]].get())
                 phrase_editors[param["key"]] = widget
             else:
-                widget = ttk.Entry(section, textvariable=var_state[param["key"]], width=14)
+                # Addresses, paths and model names need room; numbers do not.
+                widget = ttk.Entry(section, textvariable=var_state[param["key"]], width=40 if kind == "text" else 14)
             widget.grid(
                 row=row,
                 column=1,
@@ -375,6 +494,8 @@ def run_gui() -> int:
                 row=row + 1, column=0, columnspan=2, sticky="ew", pady=(0, 4)
             )
             help_labels.append((section, help_label))
+        if any(param["key"] == "API_BASE_URL" for param in params):
+            add_api_key_row(section, len(params) * 2)
     # Fixed wraplength=720 clips help text when windowed; track each section
     # width so help re-wraps on resize instead of running off-screen. One
     # binding per section (not per row); initial pass runs after layout.
@@ -426,10 +547,11 @@ def run_gui() -> int:
                         float(values[key])
                 except (TypeError, ValueError):
                     problems.append(f"{key}: {values[key]!r} is not a valid {kind}")
-            elif kind == "backend" and str(values[key]).strip().lower() not in ("ollama", "llamacpp"):
-                problems.append(f"{key}: choose ollama or llamacpp")
+            elif kind == "backend" and str(values[key]).strip().lower() not in ("ollama", "llamacpp", "api"):
+                problems.append(f"{key}: choose ollama, llamacpp or api")
             elif kind == "model" and not values[key]:
                 problems.append(f"{key}: choose a model")
+        problems.extend(api_field_problems(values))
 
         if problems:
             for problem in problems:

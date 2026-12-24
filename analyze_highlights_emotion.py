@@ -64,7 +64,9 @@ from pipeline_config import (
     RUN_INFO_FILENAME, RUN_HISTORY_FILENAME,
     ollama_base_url, ollama_is_reachable, ollama_not_ready_message,
     llm_is_reachable, llm_not_ready_message,
+    API_BASE_URL, API_REASONING_EFFORT, API_MAX_REQUESTS, active_models,
 )
+MODEL, JUDGE_MODEL = active_models()
 
 # Folder this script lives in (vs stream_folder, the VOD folder passed on
 # the command line) - constant since .bat launchers always invoke this
@@ -86,6 +88,13 @@ EMOTION_LOCAL_MODEL_FILE = r"G:\pog_dev\models\speech-emotion-recognition-with-o
 # pipeline_stats.json at the end - see record_stage_stats().
 CALL_STATS = {"ollama_calls": 0, "ollama_seconds": 0.0, "ollama_retries": 0}
 AUDIO_SCAN_STATS = {"candidates_found": 0, "candidates_kept": 0}
+# llm_api.USAGE is never reset here (llm_api enforces API_MAX_REQUESTS against
+# it), so this remembers how much of it record_stage_stats() already folded.
+API_USAGE_KEYS = ("requests", "prompt_tokens", "completion_tokens", "cost")
+_API_USAGE_RECORDED = dict.fromkeys(API_USAGE_KEYS, 0)
+# Blocked or empty hosted replies in a row; see ollama_generate().
+API_EMPTY_REPLY_LIMIT = 3
+_API_EMPTY_REPLIES = 0
 
 # --- Managed llama-server (llamacpp two-model hot-swap) --------------------
 _LLAMA_PROC: subprocess.Popen | None = None
@@ -396,6 +405,18 @@ def invalidate_downstream(stream_folder, from_stage):
     if removed:
         print(f"Invalidated {len(removed)} stale downstream file(s): {', '.join(removed)}")
 
+def _llm_api():
+    """llm_api.py, imported only for the api backend: an install updated by an
+    older updater may lack the file, and the local backends must still run."""
+    try:
+        import llm_api
+    except ModuleNotFoundError as exc:
+        if exc.name != "llm_api":
+            raise
+        print("     [ERROR] llm_api.py is missing from the Pog Engine folder; run Update_PogEngine.bat --force or reinstall.")
+        raise SystemExit(1)
+    return llm_api
+
 # --- Pipeline-wide stats (Ollama calls, per-stage timing) ----------------
 # Persisted across stages/processes so export can report a full
 # run summary even though no single process saw the whole pipeline.
@@ -427,6 +448,15 @@ def record_stage_stats(stream_folder, stage_name, stage_seconds):
     stats["ollama_calls"] += CALL_STATS["ollama_calls"]
     stats["ollama_seconds"] += CALL_STATS["ollama_seconds"]
     stats["ollama_retries"] += CALL_STATS["ollama_retries"]
+    stats["llm_backend"] = LLM_BACKEND
+    usage = dict.fromkeys(API_USAGE_KEYS, 0)
+    if LLM_BACKEND == "api":
+        totals = _llm_api().USAGE
+        for key in API_USAGE_KEYS:
+            usage[key] = totals[key] - _API_USAGE_RECORDED[key]
+            _API_USAGE_RECORDED[key] = totals[key]
+    for key in API_USAGE_KEYS:
+        stats[f"api_{key}"] = stats.get(f"api_{key}", 0) + usage[key]
     if AUDIO_SCAN_STATS.get("candidates_found"):
         stats["audio_scan_candidates_found"] += AUDIO_SCAN_STATS["candidates_found"]
         stats["audio_scan_candidates_kept"] += AUDIO_SCAN_STATS["candidates_kept"]
@@ -443,6 +473,13 @@ def record_stage_stats(stream_folder, stage_name, stage_seconds):
     stats["last_completed_stage"] = stage_name
     stats["last_completed_at"] = datetime.now().isoformat(timespec="seconds")
     save_pipeline_stats(stream_folder, stats)
+    if LLM_BACKEND == "api":
+        cost = f"${usage['cost']:.4f}" if usage["cost"] else "not reported"
+        print(
+            f"[{stage_name}] Hosted API usage: {usage['requests']} request(s), "
+            f"{usage['prompt_tokens']} prompt + {usage['completion_tokens']} completion tokens, "
+            f"cost {cost}"
+        )
     print(f"[{stage_name}] Stage finished in {stage_seconds:.1f}s")
 
 class _Tee:
@@ -524,7 +561,21 @@ def require_ollama_ready(url):
 
     Works for both backends: Ollama (/api/version) and llama.cpp
     llama-server (/health). The name is kept for call-site compatibility.
+    The hosted API is checked by llm_api.readiness_problem().
     """
+    if LLM_BACKEND == "api":
+        llm_api = _llm_api()
+        problem = llm_api.readiness_problem(API_BASE_URL, MODEL)
+        if not problem and JUDGE_MODEL != MODEL:
+            problem = llm_api.readiness_problem(API_BASE_URL, JUDGE_MODEL, probe=False)
+        if problem:
+            print(f"     [ERROR] {problem}")
+            return False
+        print(
+            f"Transcript text will be sent to {llm_api.host_of(API_BASE_URL)} "
+            f"(discovery model: {MODEL}, judge model: {JUDGE_MODEL})."
+        )
+        return True
     if LLM_BACKEND == "llamacpp":
         base_url = LLAMA_SERVER_URL.rstrip("/")
         if llm_is_reachable(base_url):
@@ -542,7 +593,10 @@ def ollama_model_loaded(model_name, url):
 
     For llamacpp the single GGUF is resident whenever the server itself is
     reachable, so this returns True when /health answers (no /api/ps).
+    A hosted API model never needs loading.
     """
+    if LLM_BACKEND == "api":
+        return True
     if LLM_BACKEND == "llamacpp":
         try:
             return llm_is_reachable(LLAMA_SERVER_URL.rstrip("/"))
@@ -576,6 +630,9 @@ def ensure_ollama_model_ready(model_name, url, stage_label):
     For llamacpp there is no per-model load - the single GGUF is resident
     when the server is up - so this just checks /health and reports ready.
     """
+    if LLM_BACKEND == "api":
+        print(f"[{stage_label}] Using hosted model {model_name} (nothing to load).")
+        return
     if LLM_BACKEND == "llamacpp":
         if not llm_is_reachable(LLAMA_SERVER_URL.rstrip("/")):
             return  # require_ollama_ready()/ollama_generate() already report this path.
@@ -697,13 +754,42 @@ class _LlamaShimResponse:
         return self._payload
 
 def ollama_generate(payload, timeout, url=None):
-    """POST to the active LLM backend (Ollama or llama.cpp) with retries.
+    """POST to the active LLM backend (Ollama, llama.cpp or a hosted API) with retries.
 
     Every call site stays Ollama-shaped; when LLM_BACKEND is "llamacpp" this
     translates the payload to llama-server's OpenAI-compatible
     /v1/chat/completions and normalizes the response back to Ollama's shape
-    so the existing parsers need no changes.
+    so the existing parsers need no changes. When it is "api", llm_api.chat()
+    does the request and its retries; a fatal error, or
+    API_EMPTY_REPLY_LIMIT blocked/empty replies in a row, raises SystemExit so
+    that call sites catching Exception cannot checkpoint a failed paid stage.
     """
+    if LLM_BACKEND == "api":
+        global _API_EMPTY_REPLIES
+        llm_api = _llm_api()
+        start = time.time()
+        try:
+            reply = llm_api.chat(
+                API_BASE_URL, payload["model"], payload["messages"],
+                (payload.get("options") or {}).get("num_predict"),
+                effort=API_REASONING_EFFORT, max_requests=API_MAX_REQUESTS,
+            )
+        except llm_api.ApiError as exc:
+            print(f"     [ERROR] Hosted API call failed: {' '.join(str(exc).split())}")
+            raise SystemExit(1)
+        content = _strip_think_blocks(reply.text)
+        CALL_STATS["ollama_calls"] += 1
+        CALL_STATS["ollama_seconds"] += time.time() - start
+        if reply.blocked or not content.strip():
+            _API_EMPTY_REPLIES += 1
+            print(f"     [!] Hosted API returned {'a blocked' if reply.blocked else 'an empty'} reply")
+            if _API_EMPTY_REPLIES >= API_EMPTY_REPLY_LIMIT:
+                print(f"     [ERROR] {_API_EMPTY_REPLIES} blocked or empty replies in a row; stopping this stage.")
+                raise SystemExit(1)
+            content = ""
+        else:
+            _API_EMPTY_REPLIES = 0
+        return _LlamaShimResponse({"message": {"content": content}})
     if LLM_BACKEND == "llamacpp":
         is_chat = "messages" in payload
         opts = payload.get("options") or {}
@@ -881,7 +967,10 @@ def unload_ollama_model(model_name, label="emotion"):
 
     For the managed llama.cpp server this actually stops the process to free
     VRAM (matching Ollama's keep_alive:0 unload before the emotion stage).
+    A hosted API holds no local VRAM.
     """
+    if LLM_BACKEND == "api":
+        return
     if LLM_BACKEND == "llamacpp":
         _stop_llama_server(label)
         return
@@ -905,6 +994,8 @@ def unload_ollama_model(model_name, label="emotion"):
 
 def unload_all_ollama_models(label="pipeline"):
     """Unload pipeline models once all steps are finished."""
+    if LLM_BACKEND == "api":
+        return
     if LLM_BACKEND == "llamacpp":
         _stop_llama_server(label)
         return
@@ -2242,9 +2333,11 @@ def _judge_halving_round(pool, judge_batch_size, judge_instructions,
         if not batch_ranked:
             # If a batch fails to parse, fall back to its
             # top-scored candidates rather than losing the batch.
-            batch_ranked = sorted(batch, key=lambda x: x["Score"], reverse=True)[:keep_n]
+            batch_ranked = sorted(batch, key=lambda x: x["Score"], reverse=True)
 
-        survivors.extend(batch_ranked)
+        # Models often rank every row they were given; keep only the top half
+        # or the pool never shrinks.
+        survivors.extend(batch_ranked[:keep_n])
 
     return survivors
 
@@ -2286,11 +2379,15 @@ def run_judge_tournament(
             survivors = round1_survivors
             round_num = 2
             while len(survivors) > judge_batch_size:
+                pool_size = len(survivors)
                 survivors = _judge_halving_round(
                     survivors, judge_batch_size, judge_instructions,
                     transcript_blocks_by_part, round_num=round_num,
                 )
                 round_num += 1
+                # Batches of one keep their only row, so more rounds cannot help.
+                if len(survivors) >= pool_size:
+                    break
 
             ranked = run_judge_batch(
                 survivors,
@@ -2423,11 +2520,12 @@ def write_highlights_edl(stream_folder, final_highlights, top_n):
 
 def write_run_info(stream_folder, final_highlights):
     """Snapshots the models/settings used and the accumulated pipeline
-    stats (Ollama calls, per-stage timing) into run_info.json."""
+    stats (LLM calls, hosted API usage, per-stage timing) into run_info.json."""
     stats = load_pipeline_stats(stream_folder)
     run_info = {
         "run_timestamp": datetime.now().isoformat(timespec="seconds"),
         "stream_folder": stream_folder,
+        "llm_backend": LLM_BACKEND,
         "model": MODEL,
         "judge_model": JUDGE_MODEL,
         "discovery_num_ctx": DISCOVERY_NUM_CTX,
@@ -2450,6 +2548,7 @@ def write_run_info(stream_folder, final_highlights):
         "ollama_calls": stats.get("ollama_calls", 0),
         "ollama_retries": stats.get("ollama_retries", 0),
         "ollama_seconds": round(stats.get("ollama_seconds", 0.0), 1),
+        **{f"api_{key}": stats.get(f"api_{key}", 0) for key in API_USAGE_KEYS},
         "stage_seconds": stats.get("stage_seconds", {}),
         "total_pipeline_seconds": round(sum(stats.get("stage_seconds", {}).values()), 1),
     }
@@ -2842,12 +2941,15 @@ def run_stage_discovery(stream_folder):
         highlights, part_errors = run_discovery(stream_folder, parts, PROMPTS)
 
         if not highlights and part_errors > 0:
+            if LLM_BACKEND == "api":
+                llm_name, causes = "the hosted API", "hosted API unreachable, unexpected reply, etc."
+            else:
+                llm_name, causes = "Ollama", "Ollama not running, model failed to load, connection refused, etc."
             print(
                 f"Discovery produced 0 candidates and {part_errors}/{len(parts)} transcript "
-                f"part(s) raised an error while calling Ollama (see the ERROR lines above, "
-                f"or log_discovery.txt) - this looks like a failed run (Ollama not running, "
-                f"model failed to load, connection refused, etc.), not a stream that "
-                f"genuinely has nothing worth clipping."
+                f"part(s) raised an error while calling {llm_name} (see the ERROR lines above, "
+                f"or log_discovery.txt) - this looks like a failed run ({causes}), "
+                f"not a stream that genuinely has nothing worth clipping."
             )
             print(
                 "Not saving a checkpoint for this, so the next run retries discovery from "
@@ -3045,10 +3147,11 @@ def run_stage_export(stream_folder):
 
         stats = load_pipeline_stats(stream_folder)
         total_seconds = sum(stats.get("stage_seconds", {}).values())
+        call_name, time_name = ("hosted API", "the hosted API") if LLM_BACKEND == "api" else ("Ollama", "Ollama")
         print(
             f"Total pipeline time: {total_seconds / 60:.1f} min across all stages "
-            f"({stats.get('ollama_calls', 0)} Ollama call(s), "
-            f"{stats.get('ollama_seconds', 0) / 60:.1f} min in Ollama, "
+            f"({stats.get('ollama_calls', 0)} {call_name} call(s), "
+            f"{stats.get('ollama_seconds', 0) / 60:.1f} min in {time_name}, "
             f"{stats.get('ollama_retries', 0)} retry/retries)"
         )
         for s, seconds in stats.get("stage_seconds", {}).items():
@@ -3142,6 +3245,10 @@ def main():
     print("=" * 60)
     print("Stream Folder:", stream_folder)
     print()
+
+    # Before any checkpoint is touched, export included: its stats need it too.
+    if LLM_BACKEND == "api":
+        _llm_api()
 
     # Export needs no LLM, so a forced --stage export (5f) must run even when
     # the LLM server is down; every other path still requires the server (or

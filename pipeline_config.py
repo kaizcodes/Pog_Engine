@@ -128,7 +128,31 @@ DISCOVERY_NUM_PREDICT = _env_int("HIGHLIGHT_DISCOVERY_NUM_PREDICT", 2000)
 # model split collapses. Launch llama-server before Step 5; the analyzer only
 # preflights /health and never starts or stops the server itself (same policy
 # as Ollama since 2026-08-21).
+# "api" is opt-in: the text prompts (with the transcript text in them) go to a
+# hosted OpenAI-compatible endpoint at API_BASE_URL, using the user's own key.
 LLM_BACKEND = os.environ.get("LLM_BACKEND", "ollama").strip().lower()
+# The API key is deliberately NOT a setting: settings Save and the updater copy
+# this file around. llm_api.py reads it from the POG_API_KEY environment
+# variable or from Windows Credential Manager (one entry per API host).
+API_BASE_URL = os.environ.get("HIGHLIGHT_API_BASE_URL", "https://api.openai.com/v1")
+API_MODEL = os.environ.get("HIGHLIGHT_API_MODEL", "gpt-6-luna")
+# Empty = same as API_MODEL.
+API_JUDGE_MODEL = os.environ.get("HIGHLIGHT_API_JUDGE_MODEL", "")
+API_JUDGE_MODEL = API_JUDGE_MODEL or ""  # Save writes an empty field as None
+API_REASONING_EFFORT = os.environ.get("HIGHLIGHT_API_REASONING_EFFORT", "none")
+# Normalised here for every reader; a blank saved field (None) means "none".
+API_REASONING_EFFORT = (API_REASONING_EFFORT or "").strip().lower() or "none"
+API_MAX_REQUESTS = _env_int("HIGHLIGHT_API_MAX_REQUESTS", 300)
+
+
+def active_models() -> tuple[str, str]:
+    """(discovery model, judge model) for the configured backend."""
+    if LLM_BACKEND == "api":
+        discovery = (API_MODEL or "").strip()
+        return discovery, API_JUDGE_MODEL.strip() or discovery
+    return MODEL, JUDGE_MODEL
+
+
 LLAMA_SERVER_URL = os.environ.get("LLAMA_SERVER_URL", "http://localhost:8080")
 # Two-model support for llama.cpp: discovery and judge can use different GGUFs.
 # The server is managed by the pipeline - it starts with the discovery model,
@@ -402,7 +426,7 @@ EDITABLE_PARAMS = [
     # --- LLM backend ---
     {"key": "LLM_BACKEND", "env": "LLM_BACKEND", "kind": "backend", "stage": "LLM backend",
      "label": "LLM backend (LLM_BACKEND)",
-     "help": "ollama = Ollama daemon with separate discovery/judge models. llamacpp = managed llama-server that hot-swaps GGUFs (discovery GGUF then judge GGUF, matching Ollama's unload/load)."},
+     "help": "ollama = Ollama daemon with separate discovery/judge models. llamacpp = managed llama-server that hot-swaps GGUFs (discovery GGUF then judge GGUF, matching Ollama's unload/load). api = hosted OpenAI-compatible API with your own key; it sends transcript text to the provider and the provider bills you."},
     {"key": "LLAMA_SERVER_URL", "env": "LLAMA_SERVER_URL", "kind": "text", "stage": "LLM backend",
      "label": "llama.cpp server URL (LLAMA_SERVER_URL)",
      "help": "Base URL for the managed llama-server. The pipeline starts/stops the server itself, so this is just the host:port it binds to (default http://localhost:8080). Only used when LLM_BACKEND is llamacpp."},
@@ -418,6 +442,21 @@ EDITABLE_PARAMS = [
     {"key": "LLAMA_CONTEXT_SIZE", "env": "LLAMA_CONTEXT_SIZE", "kind": "int", "stage": "LLM backend",
      "label": "llama.cpp context size (LLAMA_CONTEXT_SIZE, tokens)",
      "help": "Server-launch context window (-c) for both roles. Only used when LLM_BACKEND is llamacpp."},
+    {"key": "API_BASE_URL", "env": "HIGHLIGHT_API_BASE_URL", "kind": "text", "stage": "LLM backend",
+     "label": "Hosted API base URL (API_BASE_URL)",
+     "help": "OpenAI-compatible endpoint, e.g. https://api.openai.com/v1 or https://openrouter.ai/api/v1. Must be https unless it is on this PC. Only used when LLM_BACKEND is api."},
+    {"key": "API_MODEL", "env": "HIGHLIGHT_API_MODEL", "kind": "text", "stage": "LLM backend",
+     "label": "Hosted API model (API_MODEL)",
+     "help": "Model id as the provider spells it (OpenRouter ids contain a '/'). Only used when LLM_BACKEND is api."},
+    {"key": "API_JUDGE_MODEL", "env": "HIGHLIGHT_API_JUDGE_MODEL", "kind": "text", "stage": "LLM backend",
+     "label": "Hosted API judge model (API_JUDGE_MODEL)",
+     "help": "Model for verify/judge. Leave empty to use API_MODEL. Only used when LLM_BACKEND is api."},
+    {"key": "API_REASONING_EFFORT", "env": "HIGHLIGHT_API_REASONING_EFFORT", "kind": "text", "stage": "LLM backend",
+     "label": "Hosted API reasoning effort (API_REASONING_EFFORT)",
+     "help": "none (default) is cheapest. Other values (such as low, medium, high) are passed to the provider, and reasoning is billed as output. Only used when LLM_BACKEND is api."},
+    {"key": "API_MAX_REQUESTS", "env": "HIGHLIGHT_API_MAX_REQUESTS", "kind": "int", "stage": "LLM backend",
+     "label": "Hosted API request cap (API_MAX_REQUESTS)",
+     "help": "The run stops instead of sending more paid requests than this. Only used when LLM_BACKEND is api."},
     # --- General pipeline behavior ---
     {"key": "AUTO_SLEEP_AFTER_PIPELINE", "env": "AUTO_SLEEP_AFTER_PIPELINE", "kind": "bool", "stage": "General",
      "label": "Put PC to sleep after pipeline completes",
@@ -778,9 +817,26 @@ def list_ollama_models() -> tuple[list[str], str | None]:
             names.append(name)
     return names, None
 
+def _api_readiness_problem(base_url: str) -> str | None:
+    """None when the hosted API is ready, else llm_api's one-line fix.
+
+    Free requests only. The judge model is checked without a second probe.
+    """
+    import llm_api  # here so the local backends never depend on it
+
+    discovery, judge = active_models()
+    problem = llm_api.readiness_problem(base_url, discovery)
+    if problem is None and judge != discovery:
+        problem = llm_api.readiness_problem(base_url, judge, probe=False)
+    return problem
+
+
 def llm_is_reachable(base_url: str, timeout: float = 3) -> bool:
     """True only when the active backend's server answers its health endpoint:
-    Ollama /api/version, llama-server /health."""
+    Ollama /api/version, llama-server /health. For api, True when llm_api finds
+    no readiness problem (``timeout`` does not apply)."""
+    if LLM_BACKEND == "api":
+        return _api_readiness_problem(base_url) is None
     try:
         if LLM_BACKEND == "llamacpp":
             response = requests.get(base_url.rstrip("/") + "/health", timeout=timeout)
@@ -793,6 +849,13 @@ def llm_is_reachable(base_url: str, timeout: float = 3) -> bool:
 
 
 def llm_not_ready_message(base_url: str) -> str:
+    if LLM_BACKEND == "api":
+        problem = _api_readiness_problem(base_url) or "the readiness check failed; try again."
+        return (
+            f"The hosted API is not ready: {problem}\n"
+            "Close the RunAll GUI, fix this (API settings and key are in ConfigurePogEngine.bat), "
+            "then run 6_RunAllSteps.bat again."
+        )
     if LLM_BACKEND == "llamacpp":
         return (
             f"llama-server is not active at {base_url}.\n"
