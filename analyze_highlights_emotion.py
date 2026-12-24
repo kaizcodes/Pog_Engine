@@ -38,6 +38,7 @@ import bisect
 import difflib
 import io
 import argparse
+import importlib
 from datetime import datetime
 from pathlib import Path
 from pipeline_config import (
@@ -65,8 +66,14 @@ from pipeline_config import (
     ollama_base_url, ollama_is_reachable, ollama_not_ready_message,
     llm_is_reachable, llm_not_ready_message,
     API_BASE_URL, API_REASONING_EFFORT, API_MAX_REQUESTS, API_FLEX, active_models,
+    active_judge_service, NACE_PLAN,
 )
 MODEL, JUDGE_MODEL = active_models()
+# Set when Jev or Nace checks and ranks the clips instead of JUDGE_MODEL.
+JUDGE_SERVICE, JUDGE_SERVICE_MODEL = active_judge_service()
+# Clips whose transcript backs the title less than this are dropped. On 150 clips
+# from a real VOD it dropped 23 of the 25 that an LLM judge rejected.
+SERVICE_MIN_SUPPORT = 0.3
 
 # Folder this script lives in (vs stream_folder, the VOD folder passed on
 # the command line) - constant since .bat launchers always invoke this
@@ -415,14 +422,21 @@ def invalidate_downstream(stream_folder, from_stage):
 def _llm_api():
     """llm_api.py, imported only for the api backend: an install updated by an
     older updater may lack the file, and the local backends must still run."""
+    return _optional_module("llm_api")
+
+
+def _judge_service():
+    return _optional_module("judge_service")
+
+
+def _optional_module(name):
     try:
-        import llm_api
+        return importlib.import_module(name)
     except ModuleNotFoundError as exc:
-        if exc.name != "llm_api":
+        if exc.name not in ("llm_api", "judge_service"):
             raise
-        print("     [ERROR] llm_api.py is missing from the Pog Engine folder; run Update_PogEngine.bat --force or reinstall.")
+        print(f"     [ERROR] {exc.name}.py is missing from the Pog Engine folder; run Update_PogEngine.bat --force or reinstall.")
         raise SystemExit(1)
-    return llm_api
 
 # --- Pipeline-wide stats (Ollama calls, per-stage timing) ----------------
 # Persisted across stages/processes so export can report a full
@@ -2216,6 +2230,53 @@ def verify_candidates(highlights, transcript_blocks_by_part, verify_prompt_heade
 
     return verified_highlights, total_items, total_verdicts_parsed
 
+# --- Judging with Jev or Nace ---------------------------------------------
+
+def rate_with_service(highlights, transcript_blocks_by_part):
+    """Give every highlight ServiceSupport and ServiceRating.
+
+    Verification and judging need different answers about the same clips, so all
+    questions go out together and the judge stage finds its answers already here.
+    """
+    todo = [h for h in highlights if h.get("ServiceModel") != JUDGE_SERVICE_MODEL]
+    if not todo:
+        return
+    judge_service = _judge_service()
+    clips = [
+        {
+            "title": h["Title"],
+            "reason": h["Reason"],
+            "transcript": candidate_transcript_snippet(h, transcript_blocks_by_part)
+            or "(no transcript text found near this timestamp)",
+        }
+        for h in todo
+    ]
+    try:
+        verdicts, summary = judge_service.judge_clips(JUDGE_SERVICE, JUDGE_SERVICE_MODEL, clips, NACE_PLAN)
+    except judge_service.ApiError as exc:
+        # No checkpoint is saved, so the next run repeats only this stage.
+        print(f"     [ERROR] {exc}")
+        raise SystemExit(1)
+    print(f"     {summary}")
+    for h, verdict in zip(todo, verdicts):
+        h["ServiceModel"] = JUDGE_SERVICE_MODEL
+        h["ServiceSupport"] = round(verdict.support, 3)
+        h["ServiceRating"] = round(verdict.rating, 3)
+
+def drop_unsupported(highlights):
+    kept = [h for h in highlights if h["ServiceSupport"] >= SERVICE_MIN_SUPPORT]
+    print(f"     {len(highlights) - len(kept)} of {len(highlights)} candidates rejected as unsupported by transcript")
+    return kept
+
+def rank_by_service(highlights, top_n):
+    """Best rating first; equal ratings keep the better pre-judge score."""
+    order = sorted(highlights, key=lambda h: (h["ServiceRating"], h["Score"]), reverse=True)
+    final = []
+    for h in order[:top_n]:
+        score = min(10, max(1, round(1 + 9 * h["ServiceRating"])))
+        final.append({**h, "JudgeScore": score, "Score": score})
+    return final
+
 # --- Judging --------------------------------------------------------------
 
 def run_judge_batch(pool, keep_n, judge_instructions, transcript_blocks_by_part=None):
@@ -2545,7 +2606,7 @@ def write_run_info(stream_folder, final_highlights):
         "stream_folder": stream_folder,
         "llm_backend": LLM_BACKEND,
         "model": MODEL,
-        "judge_model": JUDGE_MODEL,
+        "judge_model": JUDGE_SERVICE_MODEL or JUDGE_MODEL,
         "discovery_num_ctx": DISCOVERY_NUM_CTX,
         "judge_num_ctx": JUDGE_NUM_CTX,
         "top_n": TOP_N,
@@ -3061,7 +3122,9 @@ def run_stage_verify(stream_folder):
     with stage_log(stream_folder, stage):
         stage_start = time.time()
 
-        if LLM_BACKEND == "llamacpp":
+        if JUDGE_SERVICE:
+            pass  # hosted: no local judge model to load
+        elif LLM_BACKEND == "llamacpp":
             if not _ensure_llama_server_for_role("judge", stage):
                 sys.exit(1)
         else:
@@ -3077,9 +3140,14 @@ def run_stage_verify(stream_folder):
             print(f"Trimmed {before_trim - len(highlights)} low-scoring candidate(s) before verification")
 
         transcript_blocks_by_part = build_transcript_blocks_by_part(stream_folder)
-        verified, total_items, total_parsed = verify_candidates(
-            highlights, transcript_blocks_by_part, VERIFY_PROMPT_HEADER, stream_folder
-        )
+        if JUDGE_SERVICE:
+            rate_with_service(highlights, transcript_blocks_by_part)
+            verified = drop_unsupported(highlights)
+            total_items = total_parsed = len(highlights)
+        else:
+            verified, total_items, total_parsed = verify_candidates(
+                highlights, transcript_blocks_by_part, VERIFY_PROMPT_HEADER, stream_folder
+            )
 
         coverage_ratio = (total_parsed / total_items) if total_items else 1.0
         if total_items > 0 and coverage_ratio < VERIFY_MIN_COVERAGE_RATIO:
@@ -3106,7 +3174,9 @@ def run_stage_judge(stream_folder):
     with stage_log(stream_folder, stage):
         stage_start = time.time()
 
-        if LLM_BACKEND == "llamacpp":
+        if JUDGE_SERVICE:
+            pass  # hosted: no local judge model to load
+        elif LLM_BACKEND == "llamacpp":
             if not _ensure_llama_server_for_role("judge", stage):
                 sys.exit(1)
         else:
@@ -3116,15 +3186,19 @@ def run_stage_judge(stream_folder):
         highlights = require_checkpoint(stream_folder, STAGE_CHECKPOINT_NAMES["verify"], stage)
         transcript_blocks_by_part = build_transcript_blocks_by_part(stream_folder)
 
-        judge_pool = highlights[:JUDGE_POOL_SIZE]
-        print(f"Running judge stage with {len(judge_pool)} candidates...")
-
-        ranked = run_judge_tournament(
-            judge_pool,
-            JUDGE_INSTRUCTIONS,
-            TOP_N,
-            transcript_blocks_by_part=transcript_blocks_by_part,
-        )
+        if JUDGE_SERVICE:
+            print(f"Running judge stage with {len(highlights)} candidates...")
+            rate_with_service(highlights, transcript_blocks_by_part)
+            ranked = rank_by_service(highlights, TOP_N)
+        else:
+            judge_pool = highlights[:JUDGE_POOL_SIZE]
+            print(f"Running judge stage with {len(judge_pool)} candidates...")
+            ranked = run_judge_tournament(
+                judge_pool,
+                JUDGE_INSTRUCTIONS,
+                TOP_N,
+                transcript_blocks_by_part=transcript_blocks_by_part,
+            )
 
         seen = set()
         final_highlights = []
@@ -3291,6 +3365,15 @@ def main():
                 return 1
         elif not require_ollama_ready(OLLAMA_URL):
             return 1
+
+        if JUDGE_SERVICE and args.stage in (None, "verify", "judge"):
+            judge_service = _judge_service()
+            problem = judge_service.readiness_problem(JUDGE_SERVICE, JUDGE_SERVICE_MODEL, NACE_PLAN)
+            if problem:
+                print(f"     [ERROR] {problem}")
+                return 1
+            service = judge_service.SERVICES[JUDGE_SERVICE]
+            print(f"Clip titles, reasons and transcript text will be sent to {service.name} ({JUDGE_SERVICE_MODEL}).")
 
     if args.stage:
         run_single_stage_forced(stream_folder, args.stage)

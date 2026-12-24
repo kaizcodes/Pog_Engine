@@ -199,6 +199,7 @@ REQUIRED_SCRIPTS = [
     "isolate_vocals.py",
     # Client for the optional hosted API backend (LLM_BACKEND="api").
     "llm_api.py",
+    "judge_service.py",
 ]
 
 REQUIRED_MODEL_FILES = [

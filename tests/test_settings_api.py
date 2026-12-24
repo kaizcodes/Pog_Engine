@@ -180,18 +180,19 @@ class NoKeySettingTest(unittest.TestCase):
             for name in (param["key"], param["env"]):
                 self.assertIsNone(secret.search(name), name)
 
-    def test_api_rows_sit_with_the_backend_row(self):
+    def test_api_rows_sit_in_the_picker_or_with_the_backend_row(self):
         rows = {param["key"]: param for param in cfg.EDITABLE_PARAMS}
         for key, env in API_SETTINGS.items():
             self.assertEqual(rows[key]["env"], env)
-            self.assertEqual(rows[key]["stage"], rows["LLM_BACKEND"]["stage"])
+            in_picker = key in ("API_BASE_URL", "API_MODEL", "API_JUDGE_MODEL")
+            self.assertEqual(rows[key]["stage"], "Models" if in_picker else rows["LLM_BACKEND"]["stage"])
 
 
 class FormTest(unittest.TestCase):
     def setUp(self):
         self.stored = {}
         stub = _stub_llm_api(
-            load_key=lambda url: os.environ.get("POG_API_KEY") or self.stored.get(url),
+            load_key=lambda url, env: os.environ.get(env) or self.stored.get(url),
             save_key=self.stored.__setitem__,
             delete_key=lambda url: self.stored.pop(url, None),
         )

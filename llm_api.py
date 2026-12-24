@@ -142,9 +142,9 @@ def _clean_key(key):
     return key
 
 
-def load_key(base_url):
-    """Return the key from POG_API_KEY, else the stored one for this host, else None."""
-    from_env = os.environ.get(KEY_ENV, "").strip()
+def load_key(base_url, env=KEY_ENV):
+    """Return the key from the environment variable, else the stored one for this host, else None."""
+    from_env = os.environ.get(env, "").strip()
     if from_env:
         return _clean_key(from_env)
     target = _target(base_url)

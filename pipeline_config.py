@@ -156,6 +156,23 @@ def active_models() -> tuple[str, str]:
     return MODEL, JUDGE_MODEL
 
 
+# Who checks and ranks the clips after discovery. "llm" = the judge model of the
+# backend above. "jev" (TypeSafe) and "nace" (Nace Drex) are hosted models that
+# answer yes/no questions about each clip; see judge_service.py.
+JUDGE_SERVICE = os.environ.get("HIGHLIGHT_JUDGE_SERVICE", "llm").strip().lower()
+# jev-latest still means 1.14, so the newest release is named here.
+JEV_MODEL = os.environ.get("HIGHLIGHT_JEV_MODEL", "jev-1.16.0") or "jev-1.16.0"
+NACE_MODEL = os.environ.get("HIGHLIGHT_NACE_MODEL", "drex-latest") or "drex-latest"
+# "free" or "paid": sets how fast requests are sent, see judge_service.py.
+NACE_PLAN = os.environ.get("HIGHLIGHT_NACE_PLAN", "free").strip().lower()
+
+
+def active_judge_service() -> tuple[str, str]:
+    """(service, model) when Jev or Nace judges the clips, else two empty strings."""
+    model = {"jev": JEV_MODEL, "nace": NACE_MODEL}.get(JUDGE_SERVICE)
+    return (JUDGE_SERVICE, model.strip()) if model else ("", "")
+
+
 LLAMA_SERVER_URL = os.environ.get("LLAMA_SERVER_URL", "http://localhost:8080")
 # Two-model support for llama.cpp: discovery and judge can use different GGUFs.
 # The server is managed by the pipeline - it starts with the discovery model,
@@ -445,15 +462,6 @@ EDITABLE_PARAMS = [
     {"key": "LLAMA_CONTEXT_SIZE", "env": "LLAMA_CONTEXT_SIZE", "kind": "int", "stage": "LLM backend",
      "label": "llama.cpp context size (LLAMA_CONTEXT_SIZE, tokens)",
      "help": "Server-launch context window (-c) for both roles. Only used when LLM_BACKEND is llamacpp."},
-    {"key": "API_BASE_URL", "env": "HIGHLIGHT_API_BASE_URL", "kind": "text", "stage": "LLM backend",
-     "label": "Hosted API base URL (API_BASE_URL)",
-     "help": "OpenAI-compatible endpoint, e.g. https://api.openai.com/v1 or https://openrouter.ai/api/v1. Must be https unless it is on this PC. Only used when LLM_BACKEND is api."},
-    {"key": "API_MODEL", "env": "HIGHLIGHT_API_MODEL", "kind": "text", "stage": "LLM backend",
-     "label": "Hosted API model (API_MODEL)",
-     "help": "Model id as the provider spells it (OpenRouter ids contain a '/'). Only used when LLM_BACKEND is api."},
-    {"key": "API_JUDGE_MODEL", "env": "HIGHLIGHT_API_JUDGE_MODEL", "kind": "text", "stage": "LLM backend",
-     "label": "Hosted API judge model (API_JUDGE_MODEL)",
-     "help": "Model for verify/judge. Leave empty to use API_MODEL. Only used when LLM_BACKEND is api."},
     {"key": "API_REASONING_EFFORT", "env": "HIGHLIGHT_API_REASONING_EFFORT", "kind": "text", "stage": "LLM backend",
      "label": "Hosted API reasoning effort (API_REASONING_EFFORT)",
      "help": "none (default) is cheapest. Other values (such as low, medium, high) are passed to the provider, and reasoning is billed as output. Only used when LLM_BACKEND is api."},
@@ -502,12 +510,33 @@ EDITABLE_PARAMS = [
      "label": "Whisper text-context carry-over (TRANSCRIPTION_MAX_CONTEXT)",
      "help": "Previous-window text fed back into the decoder. 0 decodes every 30 s window independently, which stops repeat loops that erase minutes of speech. -1 is whisper.cpp's default (unlimited carry-over, loop-prone). Changing it re-decodes existing chunk SRTs once."},
     # --- Models (per-step role assignment) ---
+    {"key": "API_BASE_URL", "env": "HIGHLIGHT_API_BASE_URL", "kind": "text", "stage": "Models",
+     "label": "Hosted API base URL (API_BASE_URL)",
+     "help": "OpenAI-compatible endpoint, e.g. https://api.openai.com/v1 or https://openrouter.ai/api/v1. Must be https unless it is on this PC."},
     {"key": "MODEL",            "env": "HIGHLIGHT_MODEL",            "kind": "model", "stage": "Models",
      "label": "Discovery / audio-titling model (MODEL)",
      "help": "Reads each transcript chunk and proposes highlight candidates, plus writes audio-scan clip titles. Long context, less careful reasoning - so this role wants a model that fits your VRAM fully and runs fast. Light models (8b/9b/14b) hold 8192 ctx on a 10 GB card; anything past ~10 GB of weights partial-offloads to CPU and slows every discovery pass. Scan auto-applies the matching tuning on selection."},
+    {"key": "API_MODEL", "env": "HIGHLIGHT_API_MODEL", "kind": "text", "stage": "Models",
+     "label": "Hosted API model (API_MODEL)",
+     "help": "Model id as the provider spells it (OpenRouter ids contain a '/')."},
     {"key": "JUDGE_MODEL",      "env": "HIGHLIGHT_JUDGE_MODEL",      "kind": "model", "stage": "Models",
      "label": "Judge / verify model (JUDGE_MODEL)",
      "help": "Verify and judge ranking. Shorter prompts, careful structured output - so this role wants the smartest dense model your machine can hold. Must support /api/chat with think:false. Dense weights run every parameter per token (accurate but slower under offload); MoE weights fire a fraction per token (cheaper per token but bigger on disk/RAM). Big models need ~16 GB free RAM for partial offload - the pre-flight warns before loading."},
+    {"key": "API_JUDGE_MODEL", "env": "HIGHLIGHT_API_JUDGE_MODEL", "kind": "text", "stage": "Models",
+     "label": "Hosted API judge model (API_JUDGE_MODEL)",
+     "help": "Model for verify/judge. Leave empty to use API_MODEL."},
+    {"key": "JUDGE_SERVICE", "env": "HIGHLIGHT_JUDGE_SERVICE", "kind": "choice", "choices": ["llm", "jev", "nace"], "stage": "Models",
+     "label": "Clip judge (JUDGE_SERVICE)",
+     "help": "Who ranks the clips. llm = the model above. jev (TypeSafe) and nace (Nace Drex) are fast hosted judges that get your clip titles and transcript text."},
+    {"key": "JEV_MODEL", "env": "HIGHLIGHT_JEV_MODEL", "kind": "text", "stage": "Models",
+     "label": "Jev model (JEV_MODEL)",
+     "help": "Type any Jev model id. jev-1.16.0 is the newest release (December 2026)."},
+    {"key": "NACE_MODEL", "env": "HIGHLIGHT_NACE_MODEL", "kind": "text", "stage": "Models",
+     "label": "Nace model (NACE_MODEL)",
+     "help": "Type any Drex model id. drex-latest is always the newest one Nace serves."},
+    {"key": "NACE_PLAN", "env": "HIGHLIGHT_NACE_PLAN", "kind": "choice", "choices": ["free", "paid"], "stage": "Models",
+     "label": "Nace plan (NACE_PLAN)",
+     "help": "Sets how fast requests are sent. free = up to 120 a minute, 8 at once. paid = up to 1200 a minute, 16 at once; Nace counts an account as paid after its first top-up."},
     # --- Ollama connection / generation budget ---
     {"key": "DISCOVERY_NUM_CTX", "env": "HIGHLIGHT_DISCOVERY_NUM_CTX", "kind": "int", "stage": "Ollama",
      "label": "Discovery context window (DISCOVERY_NUM_CTX, tokens)",

@@ -76,6 +76,7 @@ MANAGED_FILES = [
     "isolate_vocals.py",
     "configure_models.py",
     "llm_api.py",
+    "judge_service.py",
     "pog_engine_setup.py",
     "pog_engine_update.py",
     "View_Pipeline_Duration_History.py",

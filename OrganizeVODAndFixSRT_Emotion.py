@@ -30,6 +30,7 @@ from pipeline_config import (
     EMOTION_MODEL_ID,
     LLM_BACKEND,
     API_BASE_URL,
+    active_judge_service,
     active_models,
     LLAMA_SERVER_URL, LLAMA_MODEL_PATH, LLAMA_DISCOVERY_MODEL_PATH, LLAMA_JUDGE_MODEL_PATH, LLAMA_CONTEXT_SIZE,
     NOISE_GATE_ATTACK_MS,
@@ -57,6 +58,7 @@ from pipeline_config import (
 # The models the active backend really uses (the hosted pair when it is "api"),
 # for step labels, the Step 5 preflight and the unload on Stop.
 MODEL, JUDGE_MODEL = active_models()
+JUDGE_LABEL = active_judge_service()[1] or JUDGE_MODEL
 
 DEFAULT_CHUNK_MINUTES = 25
 MIN_REPEAT_SENTENCE_WORDS = 3
@@ -1944,12 +1946,12 @@ ANALYSIS_STAGE_DETAILS = {
     },
     "5d. Verification": {
         "task": "Verification: checking candidates against transcript",
-        "model": f"Model: {JUDGE_MODEL}",
+        "model": f"Model: {JUDGE_LABEL}",
         "next": "Next: Judging — rank the candidate pool",
     },
     "5e. Judging": {
         "task": "Judging: ranking the candidate pool",
-        "model": f"Model: {JUDGE_MODEL}",
+        "model": f"Model: {JUDGE_LABEL}",
         "next": "Next: Export — write CSV, EDL, and run metadata",
     },
     "5f. Export": {
@@ -2051,7 +2053,7 @@ def _step_model_details(index: int, target_folder: Path | None = None) -> tuple[
         return "Process: regroup captions into transcript_part files", ""
     return (
         "Process: discovery → audio scan → emotion → verification → judging → export",
-        f"Models: {MODEL} / {JUDGE_MODEL} / {EMOTION_MODEL_ID if EMOTION_ENABLED else 'emotion disabled'}",
+        f"Models: {MODEL} / {JUDGE_LABEL} / {EMOTION_MODEL_ID if EMOTION_ENABLED else 'emotion disabled'}",
     )
 
 
@@ -4132,10 +4134,10 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
                 state["model"] = f"Title model when needed: {MODEL}"
             elif "verifying " in lowered:
                 state["task"] = "Running mini-process: Verification"
-                state["model"] = f"Model: {JUDGE_MODEL}"
+                state["model"] = f"Model: {JUDGE_LABEL}"
             elif "running judge stage" in lowered or "judging in " in lowered:
                 state["task"] = "Running mini-process: Judging"
-                state["model"] = f"Model: {JUDGE_MODEL}"
+                state["model"] = f"Model: {JUDGE_LABEL}"
             elif "loading ollama model" in lowered or (
                 "ollama model" in lowered and " ready in " in lowered
             ) or "llama-server model ready" in lowered:

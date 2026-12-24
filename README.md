@@ -4,7 +4,7 @@
 
 Finish your stream, run Pog Engine, and get your best moments without scrubbing through hours of footage.
 
-**Fully offline by default.** The optional [hosted API mode](#using-a-hosted-api-instead-of-ollama-optional) sends transcript text, generated titles and timestamps to the provider you pick, never audio or video.
+**Fully offline by default.** The optional [hosted API mode](#using-a-hosted-api-instead-of-ollama-optional) and [hosted clip judge](#using-jev-or-nace-as-the-clip-judge-optional) send transcript text and generated titles to the provider you pick, never audio or video.
 
 Built by solo content creator, for solo content creators & editors.
 
@@ -103,8 +103,8 @@ Transcription and emotion scoring still run on your PC. Only the LLM stages use 
 1. Get an API key from your provider and set a spending limit there
 2. Launch **ConfigurePogEngine.bat**
 3. Set the LLM backend to `api`
-4. Enter the API address and the model
-5. Paste your key and click **Save key**
+4. At the top, enter the API address, paste your key and click **Save key**
+5. The model boxes appear. Type the model you want
 6. Click **Save to pipeline_config.py**
 
 Example values:
@@ -129,6 +129,20 @@ To keep it low, Pog Engine:
 - Transcript text, generated titles and timestamps are sent to the provider. Audio and video are never sent.
 - If your VOD has a single audio track, other people's voices can end up in the transcript, and that text is sent too.
 - Data policies differ between providers. OpenAI states that API data is not used for training by default. Free tiers and some hosts may train on your text. Read your provider's policy first.
+
+## Using Jev or Nace as the clip judge (optional)
+
+[TypeSafe Jev](https://docs.typesafe.ai/) and [Nace Drex](https://console.nace.ai/docs/drex/quickstart) are small hosted models that answer yes/no questions. They can check and rank your clips in seconds, but they can't find clips, so Ollama or a hosted API still does that part.
+
+1. Launch **ConfigurePogEngine.bat**
+2. Set **Clip judge** to `jev` or `nace`
+3. Paste your key and click **Save key**. The model box appears, already set to the newest model. You can type another one
+4. For Nace, set the plan to `free` or `paid`. This keeps requests inside your account's rate limit
+5. Click **Save to pipeline_config.py**
+
+A VOD with 150 candidates needs 30 requests and about 65,000 input tokens. That is less than $0.01 on either service at December 2026 prices, and it fits in the free Nace plan without waiting.
+
+Clip titles, reasons and the transcript text around each clip are sent to the service. You can set `TYPESAFE_API_KEY` or `NACE_API_KEY` instead of saving a key.
 
 ## Updating Pog Engine:
 

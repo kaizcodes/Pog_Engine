@@ -33,7 +33,7 @@ def _apply_role_tuning(role: str, model: str, set_state_value, log) -> None:
 # Window-free so tests can call these. llm_api is imported inside each one so
 # the configurator still opens for local backends if llm_api.py is missing.
 # The API key is never a setting: it goes only to llm_api's key store.
-_API_TEXT_KEYS = ("API_BASE_URL", "API_MODEL", "API_JUDGE_MODEL", "API_REASONING_EFFORT")
+_API_TEXT_KEYS = ("API_BASE_URL", "API_MODEL", "API_JUDGE_MODEL", "API_REASONING_EFFORT", "JEV_MODEL", "NACE_MODEL")
 _LLM_API_MISSING = "llm_api.py is missing - update or reinstall Pog_Engine."
 
 
@@ -60,7 +60,38 @@ def api_field_problems(values: dict) -> list[str]:
     return problems
 
 
-def api_key_status(base_url: str) -> str:
+def service_api(service: str) -> tuple[str, str]:
+    """(address, key environment variable) of a clip judge service."""
+    from judge_service import SERVICES
+    return SERVICES[service].base_url, SERVICES[service].key_env
+
+
+def has_api_key(base_url: str, env: str | None = None) -> bool:
+    try:
+        import llm_api
+        return bool(llm_api.load_key(llm_api.validate_base_url(base_url), env or llm_api.KEY_ENV))
+    except Exception:  # bad address, bad key or missing file: api_key_status() says which
+        return False
+
+
+def picker_rows(backend: str, api_key: bool, service: str, service_key: bool) -> set[str]:
+    """The rows the model picker shows. A hosted model box appears once its key exists."""
+    judged_by_service = service in ("jev", "nace")
+    rows = {"JUDGE_SERVICE"}
+    if backend == "api":
+        rows |= {"API_BASE_URL", "API_KEY"}
+        if api_key:
+            rows |= {"API_MODEL"} if judged_by_service else {"API_MODEL", "API_JUDGE_MODEL"}
+    else:
+        rows |= {"MODEL", "SCAN"} if judged_by_service else {"MODEL", "JUDGE_MODEL", "SCAN"}
+    if judged_by_service:
+        rows.add("SERVICE_KEY")
+        if service_key:
+            rows |= {"JEV_MODEL"} if service == "jev" else {"NACE_MODEL", "NACE_PLAN"}
+    return rows
+
+
+def api_key_status(base_url: str, env: str | None = None) -> str:
     """Whether a key exists for this URL's host and where from; never the key."""
     try:
         import llm_api
@@ -69,12 +100,13 @@ def api_key_status(base_url: str) -> str:
     try:
         url = llm_api.validate_base_url(base_url)
         host = llm_api.host_of(url)
-        if not llm_api.load_key(url):
-            return f"No key for {host}."
+        env = env or llm_api.KEY_ENV
+        if not llm_api.load_key(url, env):
+            return f"No key for {host} yet. Paste it and click Save key to choose a model."
     except llm_api.ApiError as exc:
         return str(exc)
-    if os.environ.get(llm_api.KEY_ENV, "").strip():
-        return f"Key for {host} comes from the {llm_api.KEY_ENV} environment variable."
+    if os.environ.get(env, "").strip():
+        return f"Key for {host} comes from the {env} environment variable."
     return f"Key saved for {host}."
 
 
@@ -259,31 +291,122 @@ def run_gui() -> int:
     models_status_var = tk.StringVar(value="Click 'Scan models' to detect installed Ollama models.")
 
     model_combos: dict[str, list[ttk.Combobox]] = {}
-    model_params = [param for param in cfg.EDITABLE_PARAMS if param["kind"] == "model"]
-    for param in model_params:
-        row_frame = ttk.Frame(top)
-        row_frame.pack(fill="x", pady=2)
-        row_frame.columnconfigure(1, weight=1)
+    picker = ttk.Frame(top)
+    picker.pack(fill="x")
+    picker.columnconfigure(0, weight=1)
+    picker_frames: dict[str, ttk.Frame] = {}
+
+    def add_picker_frame(row_id: str) -> ttk.Frame:
+        frame = ttk.Frame(picker)
+        frame.grid(row=len(picker_frames), column=0, sticky="ew", pady=2)
+        frame.columnconfigure(1, weight=1)
+        picker_frames[row_id] = frame
+        return frame
+
+    def add_picker_help(frame: ttk.Frame, **text) -> None:
+        label = ttk.Label(frame, foreground="#8a8a8a", justify="left", anchor="w", wraplength=900, **text)
+        label.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(2, 0))
+        help_labels.append((frame, label))
+
+    def add_key_row(row_id: str, label: str, get_api) -> None:
+        """The key never enters var_state, so Save cannot write it to disk.
+
+        get_api returns (address, environment variable) of the service in use.
+        """
+        frame = add_picker_frame(row_id)
+        ttk.Label(frame, text=label, width=42, anchor="w").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        controls = ttk.Frame(frame)
+        controls.grid(row=0, column=1, sticky="ew")
+        key_entry = ttk.Entry(controls, show="*")
+        key_entry.pack(side="left", fill="x", expand=True)
+        key_status_var = tk.StringVar()
+        add_picker_help(frame, textvariable=key_status_var)
+        key_status_refreshers.append(lambda: key_status_var.set(api_key_status(*get_api())))
+
+        def report(ok: bool, message: str) -> None:
+            log(f"[{'OK' if ok else '!'}] {message}")
+            status_var.set(message)
+            refresh_picker()
+            if not ok:
+                messagebox.showerror("Pog_Engine", message, parent=root)
+
+        def do_save_key() -> None:
+            ok, message = save_api_key(get_api()[0], key_entry.get())
+            if ok:
+                key_entry.delete(0, "end")
+            report(ok, message)
+
+        ttk.Button(controls, text="Save key", command=do_save_key).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            controls, text="Remove key", command=lambda: report(*remove_api_key(get_api()[0]))
+        ).pack(side="left", padx=(6, 0))
+
+    def form_text(key: str) -> str:
+        return str(var_state[key].get()).strip()
+
+    def current_service_api() -> tuple[str, str]:
+        service = form_text("JUDGE_SERVICE")
+        return service_api(service if service in ("jev", "nace") else "nace")
+
+    grown = 0  # height added to the window for extra picker rows
+
+    def fit_window() -> None:
+        """Make room for extra picker rows, so the list below keeps its height."""
+        nonlocal grown
+        root.update_idletasks()
+        if root.state() != "normal":
+            return
+        usual = sum(picker_frames[row].winfo_reqheight() + 4 for row in ("MODEL", "JUDGE_MODEL", "SCAN"))
+        height, screen = root.winfo_height() - grown, root.winfo_screenheight() - 90
+        grown = max(0, min(picker.winfo_reqheight() - usual, screen - height))
+        top_edge = max(0, min(root.winfo_y(), screen - height - grown))
+        root.geometry(f"{root.winfo_width()}x{height + grown}+{root.winfo_x()}+{top_edge}")
+
+    key_status_refreshers: list = []
+    api_only_widgets: list = []  # hosted-API rows of the list below the picker
+
+    def refresh_picker(*_args) -> None:
+        for refresh in key_status_refreshers:
+            refresh()
+        backend, service = form_text("LLM_BACKEND"), form_text("JUDGE_SERVICE")
+        shown = picker_rows(
+            backend,
+            backend == "api" and has_api_key(form_text("API_BASE_URL")),
+            service,
+            service in ("jev", "nace") and has_api_key(*service_api(service)),
+        )
+        for row_id, frame in picker_frames.items():
+            frame.grid() if row_id in shown else frame.grid_remove()
+        for widget in api_only_widgets:
+            widget.grid() if backend == "api" else widget.grid_remove()
+        if root.winfo_viewable():
+            fit_window()
+
+    for param in [param for param in cfg.EDITABLE_PARAMS if param["stage"] == "Models"]:
+        key, kind = param["key"], param["kind"]
+        row_frame = add_picker_frame(key)
         ttk.Label(row_frame, text=param["label"], width=42, anchor="w").grid(
             row=0, column=0, sticky="w", padx=(0, 8)
         )
-        combo = ttk.Combobox(
-            row_frame,
-            textvariable=var_state[param["key"]],
-            values=installed_models,
-        )
-        combo.grid(row=0, column=1, sticky="ew")
-        model_combos.setdefault(param["key"], []).append(combo)
-        _top_help = ttk.Label(row_frame, text=param["help"], foreground="#8a8a8a", justify="left", anchor="w", wraplength=800)
-        _top_help.grid(
-            row=1, column=0, columnspan=2, sticky="ew", pady=(2, 0)
-        )
-        help_labels.append((row_frame, _top_help))
-
-    scan_row = ttk.Frame(top)
-    scan_row.pack(fill="x", pady=(6, 0))
-    ttk.Button(scan_row, text="Scan models", command=refresh_models).pack(side="left")
-    ttk.Label(scan_row, textvariable=models_status_var, width=80, anchor="w").pack(side="left", padx=10)
+        if kind == "model":
+            widget = ttk.Combobox(row_frame, textvariable=var_state[key], values=installed_models)
+            model_combos.setdefault(key, []).append(widget)
+        elif kind == "choice":
+            widget = ttk.Combobox(row_frame, textvariable=var_state[key], values=param["choices"], state="readonly")
+        else:
+            widget = ttk.Entry(row_frame, textvariable=var_state[key])
+        widget.grid(row=0, column=1, sticky="ew")
+        add_picker_help(row_frame, text=param["help"])
+        if key == "API_BASE_URL":
+            add_key_row("API_KEY", "Hosted API key", lambda: (form_text("API_BASE_URL"), None))
+        elif key == "API_JUDGE_MODEL":
+            scan_row = add_picker_frame("SCAN")
+            ttk.Button(scan_row, text="Scan models", command=refresh_models).pack(side="left")
+            ttk.Label(scan_row, textvariable=models_status_var, width=80, anchor="w").pack(side="left", padx=10)
+        elif key == "JUDGE_SERVICE":
+            add_key_row("SERVICE_KEY", "Clip judge API key", current_service_api)
+    for key in ("LLM_BACKEND", "API_BASE_URL", "JUDGE_SERVICE"):
+        var_state[key].trace_add("write", refresh_picker)
 
     def set_state_value(key: str, value) -> None:
         editor = phrase_editors.get(key)
@@ -388,45 +511,6 @@ def run_gui() -> int:
     canvas.pack(side="left", fill="both", expand=True)
     scrollbar.pack(side="right", fill="y")
 
-    def add_api_key_row(section, row: int) -> None:
-        """The key never enters var_state, so Save cannot write it to disk."""
-        ttk.Label(section, text="API key", anchor="w").grid(
-            row=row, column=0, sticky="ew", padx=(0, 8), pady=(2, 0)
-        )
-        controls = ttk.Frame(section)
-        controls.grid(row=row, column=1, sticky="w", pady=(2, 0))
-        key_entry = ttk.Entry(controls, show="*", width=40)
-        key_entry.pack(side="left")
-        url_var = var_state["API_BASE_URL"]
-        key_status_var = tk.StringVar()
-
-        def refresh_key_status(*_args) -> None:
-            key_status_var.set(api_key_status(str(url_var.get())))
-
-        def report(ok: bool, message: str) -> None:
-            log(f"[{'OK' if ok else '!'}] {message}")
-            status_var.set(message)
-            refresh_key_status()
-            if not ok:
-                messagebox.showerror("Pog_Engine", message, parent=root)
-
-        def do_save_key() -> None:
-            ok, message = save_api_key(str(url_var.get()), key_entry.get())
-            if ok:
-                key_entry.delete(0, "end")
-            report(ok, message)
-
-        def do_remove_key() -> None:
-            report(*remove_api_key(str(url_var.get())))
-
-        ttk.Button(controls, text="Save key", command=do_save_key).pack(side="left", padx=(6, 0))
-        ttk.Button(controls, text="Remove key", command=do_remove_key).pack(side="left", padx=(6, 0))
-        key_status = ttk.Label(section, textvariable=key_status_var, foreground="#8a8a8a", wraplength=720, justify="left", anchor="w")
-        key_status.grid(row=row + 1, column=0, columnspan=2, sticky="ew", pady=(0, 4))
-        help_labels.append((section, key_status))
-        url_var.trace_add("write", refresh_key_status)
-        refresh_key_status()
-
     by_stage: dict[str, list[dict]] = {}
     for param in cfg.EDITABLE_PARAMS:
         by_stage.setdefault(param["stage"], []).append(param)
@@ -445,9 +529,8 @@ def run_gui() -> int:
 
         for row_index, param in enumerate(params):
             row = row_index * 2
-            ttk.Label(section, text=param["label"], anchor="w").grid(
-                row=row, column=0, sticky="ew", padx=(0, 8), pady=(2, 0)
-            )
+            name_label = ttk.Label(section, text=param["label"], anchor="w")
+            name_label.grid(row=row, column=0, sticky="ew", padx=(0, 8), pady=(2, 0))
             kind = param["kind"]
             if kind == "bool":
                 widget = ttk.Checkbutton(section, variable=var_state[param["key"]])
@@ -494,8 +577,9 @@ def run_gui() -> int:
                 row=row + 1, column=0, columnspan=2, sticky="ew", pady=(0, 4)
             )
             help_labels.append((section, help_label))
-        if any(param["key"] == "API_BASE_URL" for param in params):
-            add_api_key_row(section, len(params) * 2)
+            if param["key"].startswith("API_"):
+                api_only_widgets.extend((name_label, widget, help_label))
+    refresh_picker()
     # Fixed wraplength=720 clips help text when windowed; track each section
     # width so help re-wraps on resize instead of running off-screen. One
     # binding per section (not per row); initial pass runs after layout.
@@ -512,6 +596,7 @@ def run_gui() -> int:
             _seen_sections.add(_sid)
             _section.bind("<Configure>", lambda _e: _rewrap_help(), add="+")
     root.after(100, _rewrap_help)
+    root.after(200, fit_window)
 
     def log(message: str) -> None:
         log_box.configure(state="normal")
@@ -549,6 +634,8 @@ def run_gui() -> int:
                     problems.append(f"{key}: {values[key]!r} is not a valid {kind}")
             elif kind == "backend" and str(values[key]).strip().lower() not in ("ollama", "llamacpp", "api"):
                 problems.append(f"{key}: choose ollama, llamacpp or api")
+            elif kind == "choice" and values[key] not in param["choices"]:
+                problems.append(f"{key}: choose {' or '.join(param['choices'])}")
             elif kind == "model" and not values[key]:
                 problems.append(f"{key}: choose a model")
         problems.extend(api_field_problems(values))
