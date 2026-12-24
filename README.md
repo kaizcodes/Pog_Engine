@@ -102,10 +102,11 @@ Transcription and emotion scoring still run on your PC. Only the LLM stages use 
 
 1. Get an API key from your provider and set a spending limit there
 2. Launch **ConfigurePogEngine.bat**
-3. Set the LLM backend to `api`
-4. At the top, enter the API address, paste your key and click **Save key**
+3. In the **LLM backend** box, choose `api`. The llama.cpp settings go dark because they are not used
+4. Pick or type the address, paste your key and click **Save key**
 5. The model boxes appear. Type the model you want
-6. Click **Save to pipeline_config.py**
+6. Click **Test**. It sends each model one tiny question, so you know the key and model work before a long run
+7. Click **Save to pipeline_config.py**
 
 Example values:
 
@@ -135,8 +136,8 @@ To keep it low, Pog Engine:
 [TypeSafe Jev](https://docs.typesafe.ai/) and [Nace Drex](https://console.nace.ai/docs/drex/quickstart) are small hosted models that answer yes/no questions. They can check and rank your clips in seconds, but they can't find clips, so Ollama or a hosted API still does that part.
 
 1. Launch **ConfigurePogEngine.bat**
-2. Set **Clip judge** to `jev` or `nace`
-3. Paste your key and click **Save key**. The model box appears, already set to the newest model. You can type another one
+2. In the **Clip judge** box, choose `jev` or `nace`
+3. Paste your key and click **Save key**. The model box appears, already set to the newest model. You can type another one. Click **Test** to try it
 4. For Nace, set the plan to `free` or `paid`. This keeps requests inside your account's rate limit
 5. Click **Save to pipeline_config.py**
 

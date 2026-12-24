@@ -33,7 +33,8 @@ def _apply_role_tuning(role: str, model: str, set_state_value, log) -> None:
 # Window-free so tests can call these. llm_api is imported inside each one so
 # the configurator still opens for local backends if llm_api.py is missing.
 # The API key is never a setting: it goes only to llm_api's key store.
-_API_TEXT_KEYS = ("API_BASE_URL", "API_MODEL", "API_JUDGE_MODEL", "API_REASONING_EFFORT", "JEV_MODEL", "NACE_MODEL")
+_API_TEXT_KEYS = ("API_BASE_URL", "API_MODEL", "API_JUDGE_MODEL", "API_REASONING_EFFORT", "JEV_MODEL", "NACE_MODEL",
+                  "LLAMA_SERVER_URL")
 _LLM_API_MISSING = "llm_api.py is missing - update or reinstall Pog_Engine."
 
 
@@ -75,20 +76,103 @@ def has_api_key(base_url: str, env: str | None = None) -> bool:
 
 
 def picker_rows(backend: str, api_key: bool, service: str, service_key: bool) -> set[str]:
-    """The rows the model picker shows. A hosted model box appears once its key exists."""
-    judged_by_service = service in ("jev", "nace")
-    rows = {"JUDGE_SERVICE"}
+    """The rows the two boxes at the top show. A hosted model box appears once its key exists."""
+    rows = {"LLM_BACKEND", "JUDGE_SERVICE"}
     if backend == "api":
         rows |= {"API_BASE_URL", "API_KEY"}
         if api_key:
-            rows |= {"API_MODEL"} if judged_by_service else {"API_MODEL", "API_JUDGE_MODEL"}
+            rows |= {"API_MODEL", "API_JUDGE_MODEL"}
     else:
-        rows |= {"MODEL", "SCAN"} if judged_by_service else {"MODEL", "JUDGE_MODEL", "SCAN"}
-    if judged_by_service:
+        rows |= {"MODEL", "JUDGE_MODEL", "SCAN"}
+    if service in ("jev", "nace"):
         rows.add("SERVICE_KEY")
         if service_key:
             rows |= {"JEV_MODEL"} if service == "jev" else {"NACE_MODEL", "NACE_PLAN"}
     return rows
+
+
+LLAMA_KEYS = ("LLAMA_DISCOVERY_MODEL_PATH", "LLAMA_JUDGE_MODEL_PATH", "LLAMA_MODEL_PATH",
+              "LLAMA_SERVER_URL", "LLAMA_CONTEXT_SIZE")
+API_OPTION_KEYS = ("API_REASONING_EFFORT", "API_MAX_REQUESTS", "API_FLEX")
+
+
+def unused_rows(backend: str, service: str) -> set[str]:
+    """The rows the current choices ignore; the window darkens them."""
+    unused = set()
+    if backend != "llamacpp":
+        unused.update(LLAMA_KEYS)
+    else:
+        unused.update(("MODEL", "JUDGE_MODEL", "SCAN"))
+    if backend != "api":
+        unused.update(API_OPTION_KEYS)
+    if service in ("jev", "nace"):
+        unused.update(("JUDGE_MODEL", "API_JUDGE_MODEL", "LLAMA_JUDGE_MODEL_PATH"))
+    return unused
+
+
+def clean_path(text: str) -> str:
+    """A path that is safe to save: Explorer's "Copy as path" adds quotes, and the
+    config writer does not escape backslashes. Windows accepts forward slashes."""
+    return str(text or "").strip().strip('"').strip().replace("\\", "/")
+
+
+def backend_problem(values: dict, api_key: bool, installed: list[str] | None) -> str | None:
+    """What still stops the chosen LLM backend from running, or None.
+
+    installed: the Ollama models found, None while that is unknown.
+    """
+    def value(key: str) -> str:
+        return str(values.get(key) or "").strip()
+
+    backend, needs_judge = value("LLM_BACKEND"), value("JUDGE_SERVICE") not in ("jev", "nace")
+    if backend == "api":
+        problems = api_field_problems(values)
+        if not api_key:
+            problems = [problem for problem in problems if not problem.startswith("API_MODEL")]
+            problems.append("Save an API key")
+        return problems[0] if problems else None
+    if backend == "llamacpp":
+        discovery, judge, both = (clean_path(value(key)) for key in LLAMA_KEYS[:3])
+        needed = [discovery or both] + ([judge or discovery or both] if needs_judge else [])
+        for path in needed:
+            if not path:
+                return "Choose a GGUF file in the llama.cpp section"
+            if not Path(path).is_file():
+                return f"File not found: {path.rsplit('/', 1)[-1]}"
+        return None
+    if installed is None:
+        return None
+    if not installed:
+        return "No Ollama models found"
+    for name in [value("MODEL")] + ([value("JUDGE_MODEL")] if needs_judge else []):
+        if name not in installed and f"{name}:latest" not in installed:
+            return f"{name or 'A model'} is not installed in Ollama"
+    return None
+
+
+def judge_problem(service: str, service_key: bool) -> str | None:
+    return "Save an API key" if service in ("jev", "nace") and not service_key else None
+
+
+def check_hosted_llm(values: dict) -> str | None:
+    """Send each hosted model one tiny question. Return the problem, or None."""
+    import llm_api
+    models = [values["API_MODEL"]]
+    if values["JUDGE_SERVICE"] not in ("jev", "nace") and values["API_JUDGE_MODEL"]:
+        models.append(values["API_JUDGE_MODEL"])
+    for model in dict.fromkeys(models):
+        try:
+            llm_api.chat(values["API_BASE_URL"], model, [{"role": "user", "content": "Reply with OK."}], 50,
+                         effort=values["API_REASONING_EFFORT"] or "none", timeout=60)
+        except llm_api.ApiError as exc:
+            return str(exc)
+    return None
+
+
+def check_clip_judge(values: dict) -> str | None:
+    import judge_service
+    service = values["JUDGE_SERVICE"]
+    return judge_service.readiness_problem(service, values[f"{service.upper()}_MODEL"], values["NACE_PLAN"])
 
 
 def api_key_status(base_url: str, env: str | None = None) -> str:
@@ -138,9 +222,13 @@ def remove_api_key(base_url: str) -> tuple[bool, str]:
         return False, str(exc)
 
 
+DARK_TEXT = "#5a5a5a"
+
+
 def run_gui() -> int:
+    import threading
     import tkinter as tk
-    from tkinter import messagebox, ttk
+    from tkinter import filedialog, messagebox, ttk
 
     root = tk.Tk()
     root.title("Pog_Engine - Configure Pog Engine")
@@ -156,16 +244,27 @@ def run_gui() -> int:
     style.configure("TLabelframe.Label", background="#121212", foreground="#f2f2f2", font=("Segoe UI", 10, "bold"))
     style.configure("TLabel", background="#121212", foreground="#f2f2f2")
     style.configure("TButton", background="#242424", foreground="#f2f2f2", bordercolor="#3a3a3a")
-    style.map("TButton", background=[("active", "#333333")], foreground=[("disabled", "#666666")])
+    style.map("TButton", background=[("disabled", "#161616"), ("active", "#333333")],
+              foreground=[("disabled", DARK_TEXT)], bordercolor=[("disabled", "#2a2a2a")],
+              lightcolor=[("disabled", "#2a2a2a")], darkcolor=[("disabled", "#2a2a2a")])
     style.configure("TEntry", fieldbackground="#1e1e1e", foreground="#f2f2f2")
     style.configure("TCombobox", fieldbackground="#1e1e1e", foreground="#f2f2f2", background="#1e1e1e")
-    style.map("TCombobox", fieldbackground=[("readonly", "#1e1e1e")], foreground=[("readonly", "#f2f2f2")])
+    # Rows the current choices ignore are disabled and dark.
+    for name in ("TEntry", "TCombobox"):
+        style.map(name, fieldbackground=[("disabled", "#161616"), ("readonly", "#1e1e1e")],
+                  foreground=[("disabled", DARK_TEXT), ("readonly", "#f2f2f2")],
+                  bordercolor=[("disabled", "#2a2a2a")], lightcolor=[("disabled", "#2a2a2a")],
+                  darkcolor=[("disabled", "#2a2a2a")], arrowcolor=[("disabled", DARK_TEXT)])
+    style.map("TCheckbutton", indicatorbackground=[("disabled", "#161616")])
+    style.configure("Dark.TLabelframe", bordercolor="#2a2a2a", lightcolor="#2a2a2a", darkcolor="#2a2a2a")
+    style.configure("Dark.TLabelframe.Label", background="#121212", foreground=DARK_TEXT, font=("Segoe UI", 10, "bold"))
     style.configure("Accent.TButton", background="#2a6a4a", foreground="#f2f2f2", bordercolor="#3a8a5a")
     style.map("Accent.TButton", background=[("active", "#357a55")])
 
     var_state: dict[str, tk.Variable] = {}
     phrase_editors: dict[str, tk.Text] = {}
     installed_models: list[str] = []
+    scanned = False
     help_labels: list = []
     config_path = Path(cfg.__file__).resolve()
     last_discovery_model = str(getattr(cfg, "MODEL", "") or "").strip()
@@ -269,8 +368,9 @@ def run_gui() -> int:
             help_labels.append((general_frame, _gen_help))
 
     def refresh_models() -> None:
-        nonlocal installed_models
+        nonlocal installed_models, scanned
         names, warning = cfg.list_ollama_models()
+        scanned = True
         if warning:
             models_status_var.set(warning)
         else:
@@ -284,6 +384,7 @@ def run_gui() -> int:
             for key in ("MODEL", "JUDGE_MODEL"):
                 for combo in model_combos.get(key, []):
                     combo.configure(values=installed_models)
+        refresh_boxes()
         root.update_idletasks()
         _warn_memory_fit("discovery", str(var_state["MODEL"].get()).strip())
         _warn_memory_fit("judge", str(var_state["JUDGE_MODEL"].get()).strip())
@@ -291,30 +392,55 @@ def run_gui() -> int:
     models_status_var = tk.StringVar(value="Click 'Scan models' to detect installed Ollama models.")
 
     model_combos: dict[str, list[ttk.Combobox]] = {}
-    picker = ttk.Frame(top)
-    picker.pack(fill="x")
-    picker.columnconfigure(0, weight=1)
+    boxes: dict[str, ttk.LabelFrame] = {}
     picker_frames: dict[str, ttk.Frame] = {}
+    row_widgets: dict[str, list] = {}  # every widget of a setting, to darken it
+    box_help: dict[str, tuple[ttk.Label, str]] = {}  # replaced by the reason while a row is dark
+    help_vars: dict[str, tuple[tk.StringVar, dict]] = {}  # help that follows the choice
+    status_labels: dict[str, ttk.Label] = {}
+    tests: dict[str, tuple] = {}  # box -> (the values tested, the problem found)
+    for stage in ("LLM backend", "Clip judge"):
+        boxes[stage] = ttk.LabelFrame(top, text=stage, padding=(10, 4))
+        boxes[stage].pack(fill="x", pady=(0, 6))
+        boxes[stage].columnconfigure(0, weight=1)
 
-    def add_picker_frame(row_id: str) -> ttk.Frame:
-        frame = ttk.Frame(picker)
-        frame.grid(row=len(picker_frames), column=0, sticky="ew", pady=2)
+    def add_picker_frame(row_id: str, stage: str) -> ttk.Frame:
+        frame = ttk.Frame(boxes[stage])
+        frame.grid(row=len(picker_frames), column=0, sticky="ew", pady=1)
         frame.columnconfigure(1, weight=1)
         picker_frames[row_id] = frame
         return frame
 
-    def add_picker_help(frame: ttk.Frame, **text) -> None:
+    def add_picker_help(frame: ttk.Frame, **text) -> ttk.Label:
         label = ttk.Label(frame, foreground="#8a8a8a", justify="left", anchor="w", wraplength=900, **text)
-        label.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(2, 0))
+        label.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(1, 0))
         help_labels.append((frame, label))
+        return label
 
-    def add_key_row(row_id: str, label: str, get_api) -> None:
+    def form_text(key: str) -> str:
+        return str(var_state[key].get()).strip()
+
+    def form_values() -> dict:
+        keys = [param["key"] for param in cfg.EDITABLE_PARAMS if param["stage"] in (*boxes, "llama.cpp")]
+        return {key: form_text(key) for key in keys} | {"API_REASONING_EFFORT": form_text("API_REASONING_EFFORT")}
+
+    def current_service_api() -> tuple[str, str]:
+        service = form_text("JUDGE_SERVICE")
+        return service_api(service if service in ("jev", "nace") else "nace")
+
+    def tested_values(stage: str) -> tuple:
+        keys = {"LLM backend": ("API_BASE_URL", "API_MODEL", "API_JUDGE_MODEL", "JUDGE_SERVICE"),
+                "Clip judge": ("JUDGE_SERVICE", "JEV_MODEL", "NACE_MODEL")}[stage]
+        return tuple(form_text(key) for key in keys)
+
+    def add_key_row(row_id: str, stage: str, get_api, check) -> None:
         """The key never enters var_state, so Save cannot write it to disk.
 
-        get_api returns (address, environment variable) of the service in use.
+        get_api returns (address, environment variable) of the service in use;
+        check(values) tries the service out and returns the problem or None.
         """
-        frame = add_picker_frame(row_id)
-        ttk.Label(frame, text=label, width=42, anchor="w").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        frame = add_picker_frame(row_id, stage)
+        ttk.Label(frame, text="API key", width=42, anchor="w").grid(row=0, column=0, sticky="w", padx=(0, 8))
         controls = ttk.Frame(frame)
         controls.grid(row=0, column=1, sticky="ew")
         key_entry = ttk.Entry(controls, show="*")
@@ -326,27 +452,49 @@ def run_gui() -> int:
         def report(ok: bool, message: str) -> None:
             log(f"[{'OK' if ok else '!'}] {message}")
             status_var.set(message)
-            refresh_picker()
+            tests.pop(stage, None)
+            refresh_boxes()
             if not ok:
                 messagebox.showerror("Pog_Engine", message, parent=root)
 
-        def do_save_key() -> None:
+        def do_save_key(_event=None) -> None:
             ok, message = save_api_key(get_api()[0], key_entry.get())
             if ok:
                 key_entry.delete(0, "end")
             report(ok, message)
 
+        def do_test() -> None:
+            """Runs in a thread, because a slow provider would freeze the window."""
+            tested, values, result = tested_values(stage), form_values(), []
+
+            def work() -> None:
+                try:
+                    result.append(check(values))
+                except Exception as exc:
+                    result.append(f"The test failed ({type(exc).__name__})")
+
+            def poll() -> None:
+                if not result:
+                    root.after(100, poll)
+                    return
+                tests[stage] = (tested, result[0])
+                test_button.state(["!disabled"])
+                log(f"[{'!' if result[0] else 'OK'}] {stage} test: {result[0] or 'it answered'}")
+                refresh_boxes()
+
+            test_button.state(["disabled"])
+            status_labels[stage].configure(text="\u25cf Testing...", foreground="#8a8a8a")
+            threading.Thread(target=work, daemon=True).start()
+            poll()
+
+        key_entry.bind("<Return>", do_save_key)
         ttk.Button(controls, text="Save key", command=do_save_key).pack(side="left", padx=(6, 0))
         ttk.Button(
             controls, text="Remove key", command=lambda: report(*remove_api_key(get_api()[0]))
         ).pack(side="left", padx=(6, 0))
-
-    def form_text(key: str) -> str:
-        return str(var_state[key].get()).strip()
-
-    def current_service_api() -> tuple[str, str]:
-        service = form_text("JUDGE_SERVICE")
-        return service_api(service if service in ("jev", "nace") else "nace")
+        test_button = ttk.Button(controls, text="Test", command=do_test)
+        test_button.pack(side="left", padx=(6, 0))
+        test_buttons[stage] = test_button
 
     grown = 0  # height added to the window for extra picker rows
 
@@ -356,57 +504,118 @@ def run_gui() -> int:
         root.update_idletasks()
         if root.state() != "normal":
             return
-        usual = sum(picker_frames[row].winfo_reqheight() + 4 for row in ("MODEL", "JUDGE_MODEL", "SCAN"))
         height, screen = root.winfo_height() - grown, root.winfo_screenheight() - 90
-        grown = max(0, min(picker.winfo_reqheight() - usual, screen - height))
+        used = sum(box.winfo_reqheight() + 6 for box in boxes.values())
+        grown = max(0, min(used - 183, screen - height))  # 183: the model rows the window was sized for
         top_edge = max(0, min(root.winfo_y(), screen - height - grown))
         root.geometry(f"{root.winfo_width()}x{height + grown}+{root.winfo_x()}+{top_edge}")
 
     key_status_refreshers: list = []
-    api_only_widgets: list = []  # hosted-API rows of the list below the picker
+    test_buttons: dict[str, ttk.Button] = {}
+    list_sections: dict[str, ttk.LabelFrame] = {}  # the darkened-when-unused sections of the list
+    shown_rows: set[str] = set()
 
-    def refresh_picker(*_args) -> None:
+    open_problems: dict[str, str | None] = {}  # box -> what is still missing
+
+    def show_status(stage: str, problem: str | None, hosted: bool, key_saved: bool) -> None:
+        tested, result = tests.get(stage, (None, None))
+        text, color = "Ready", "#5fcf8f"
+        if hosted and tested == tested_values(stage) and not problem:
+            problem, text = result, "Works"
+        elif hosted:
+            text, color = "Key saved. Click Test to try it", "#c8c8c8"
+        elif stage == "LLM backend" and form_text("LLM_BACKEND") == "ollama" and not scanned:
+            text, color = "Checking Ollama...", "#c8c8c8"
+        open_problems[stage] = problem
+        test_buttons[stage].state(["!disabled" if key_saved else "disabled"])
+        status_labels[stage].configure(
+            text=f"\u25cf {problem or text}", foreground="#e0a84a" if problem else color
+        )
+
+    def set_used(key: str, used: bool) -> None:
+        for widget in row_widgets.get(key, []):
+            if isinstance(widget, ttk.Label):
+                is_help = any(widget is label for _section, label in help_labels)
+                widget.configure(foreground=("#8a8a8a" if is_help else "#f2f2f2") if used else DARK_TEXT)
+            else:
+                widget.state(["!disabled" if used else "disabled"])
+
+    def refresh_boxes(*_args) -> None:
+        """Show, darken and explain the rows for the current choices."""
+        nonlocal shown_rows
         for refresh in key_status_refreshers:
             refresh()
         backend, service = form_text("LLM_BACKEND"), form_text("JUDGE_SERVICE")
-        shown = picker_rows(
-            backend,
-            backend == "api" and has_api_key(form_text("API_BASE_URL")),
-            service,
-            service in ("jev", "nace") and has_api_key(*service_api(service)),
-        )
+        for key, (variable, texts) in help_vars.items():
+            variable.set(texts.get(form_text(key), ""))
+        api_key = backend == "api" and has_api_key(form_text("API_BASE_URL"))
+        service_key = service in ("jev", "nace") and has_api_key(*service_api(service))
+        shown = picker_rows(backend, api_key, service, service_key)
         for row_id, frame in picker_frames.items():
             frame.grid() if row_id in shown else frame.grid_remove()
-        for widget in api_only_widgets:
-            widget.grid() if backend == "api" else widget.grid_remove()
-        if root.winfo_viewable():
+        unused = unused_rows(backend, service)
+        for key in row_widgets:
+            set_used(key, key not in unused)
+        for key, (label, text) in box_help.items():
+            reason = service if "JUDGE" in key and service in ("jev", "nace") else backend
+            label.configure(text=f"Not used with {reason}." if key in unused else text)
+        for stage, owner in (("llama.cpp", "llamacpp"), ("Hosted API options", "api")):
+            if stage in list_sections:
+                list_sections[stage].configure(
+                    text=stage if backend == owner else f"{stage} (not used with {backend})",
+                    style="TLabelframe" if backend == owner else "Dark.TLabelframe",
+                )
+        show_status("LLM backend", backend_problem(form_values(), api_key, installed_models if scanned else None),
+                    backend == "api", api_key)
+        show_status("Clip judge", judge_problem(service, service_key), service in ("jev", "nace"), service_key)
+        if shown != shown_rows and root.winfo_viewable():
             fit_window()
+        shown_rows = shown
 
-    for param in [param for param in cfg.EDITABLE_PARAMS if param["stage"] == "Models"]:
-        key, kind = param["key"], param["kind"]
-        row_frame = add_picker_frame(key)
-        ttk.Label(row_frame, text=param["label"], width=42, anchor="w").grid(
-            row=0, column=0, sticky="w", padx=(0, 8)
-        )
+    def add_help(parent, param: dict) -> ttk.Label:
+        """The grey line under a setting; a dict of texts follows the setting's value."""
+        if isinstance(param["help"], dict):
+            help_vars[param["key"]] = (tk.StringVar(), param["help"])
+            return add_picker_help(parent, textvariable=help_vars[param["key"]][0])
+        box_help[param["key"]] = (add_picker_help(parent, text=param["help"]), param["help"])
+        return box_help[param["key"]][0]
+
+    for param in [param for param in cfg.EDITABLE_PARAMS if param["stage"] in boxes]:
+        key, kind, stage = param["key"], param["kind"], param["stage"]
+        row_frame = add_picker_frame(key, stage)
+        name_label = ttk.Label(row_frame, text=param["label"], width=42, anchor="w")
+        name_label.grid(row=0, column=0, sticky="w", padx=(0, 8))
         if kind == "model":
             widget = ttk.Combobox(row_frame, textvariable=var_state[key], values=installed_models)
             model_combos.setdefault(key, []).append(widget)
         elif kind == "choice":
-            widget = ttk.Combobox(row_frame, textvariable=var_state[key], values=param["choices"], state="readonly")
+            widget = ttk.Combobox(
+                row_frame, textvariable=var_state[key], values=param["choices"], state="readonly", width=14
+            )
+        elif "suggestions" in param:
+            widget = ttk.Combobox(row_frame, textvariable=var_state[key], values=param["suggestions"])
         else:
             widget = ttk.Entry(row_frame, textvariable=var_state[key])
-        widget.grid(row=0, column=1, sticky="ew")
-        add_picker_help(row_frame, text=param["help"])
+        widget.grid(row=0, column=1, sticky="w" if kind == "choice" else "ew")
+        if isinstance(widget, ttk.Combobox):
+            # The wheel would silently change the choice under the pointer.
+            widget.bind("<MouseWheel>", lambda _event: "break")
+        if key in ("LLM_BACKEND", "JUDGE_SERVICE"):
+            status_labels[stage] = ttk.Label(row_frame, anchor="w")
+            status_labels[stage].grid(row=0, column=1, sticky="ew", padx=(130, 0))
+            widget.lift()
+        row_widgets[key] = [name_label, widget, add_help(row_frame, param)]
         if key == "API_BASE_URL":
-            add_key_row("API_KEY", "Hosted API key", lambda: (form_text("API_BASE_URL"), None))
-        elif key == "API_JUDGE_MODEL":
-            scan_row = add_picker_frame("SCAN")
-            ttk.Button(scan_row, text="Scan models", command=refresh_models).pack(side="left")
-            ttk.Label(scan_row, textvariable=models_status_var, width=80, anchor="w").pack(side="left", padx=10)
+            add_key_row("API_KEY", stage, lambda: (form_text("API_BASE_URL"), None), check_hosted_llm)
+        elif key == "JUDGE_MODEL":
+            scan_row = add_picker_frame("SCAN", stage)
+            scan_button = ttk.Button(scan_row, text="Scan models", command=refresh_models)
+            scan_button.pack(side="left")
+            scan_label = ttk.Label(scan_row, textvariable=models_status_var, width=80, anchor="w")
+            scan_label.pack(side="left", padx=10)
+            row_widgets["SCAN"] = [scan_button, scan_label]
         elif key == "JUDGE_SERVICE":
-            add_key_row("SERVICE_KEY", "Clip judge API key", current_service_api)
-    for key in ("LLM_BACKEND", "API_BASE_URL", "JUDGE_SERVICE"):
-        var_state[key].trace_add("write", refresh_picker)
+            add_key_row("SERVICE_KEY", stage, current_service_api, check_clip_judge)
 
     def set_state_value(key: str, value) -> None:
         editor = phrase_editors.get(key)
@@ -511,21 +720,27 @@ def run_gui() -> int:
     canvas.pack(side="left", fill="both", expand=True)
     scrollbar.pack(side="right", fill="y")
 
+    def browse_gguf(key: str) -> None:
+        path = filedialog.askopenfilename(
+            parent=root, title="Choose a GGUF model", filetypes=[("GGUF models", "*.gguf"), ("All files", "*.*")]
+        )
+        if path:
+            var_state[key].set(path)
+
     by_stage: dict[str, list[dict]] = {}
     for param in cfg.EDITABLE_PARAMS:
         by_stage.setdefault(param["stage"], []).append(param)
 
     section_row = 0
     for stage, params in by_stage.items():
-        if stage in ("General", "Models"):
-            # General lives in the header block; model pickers render once
-            # up top beside 'Scan models'. A second copy here used to
-            # duplicate every model dropdown in this scrolling list.
-            continue
+        if stage == "General" or stage in boxes:
+            continue  # shown once, in the fixed part above this list
         section = ttk.LabelFrame(params_frame, text=stage, padding=(10, 6))
         section.grid(row=section_row, column=0, sticky="ew", pady=(0, 8))
         section.columnconfigure(1, weight=1)
         section_row += 1
+        if stage in ("llama.cpp", "Hosted API options"):
+            list_sections[stage] = section
 
         for row_index, param in enumerate(params):
             row = row_index * 2
@@ -534,22 +749,12 @@ def run_gui() -> int:
             kind = param["kind"]
             if kind == "bool":
                 widget = ttk.Checkbutton(section, variable=var_state[param["key"]])
-            elif kind == "backend":
-                widget = ttk.Combobox(
-                    section,
-                    textvariable=var_state[param["key"]],
-                    values=["ollama", "llamacpp", "api"],
-                    state="readonly",
-                    width=14,
-                )
-            elif kind == "model":
-                widget = ttk.Combobox(
-                    section,
-                    textvariable=var_state[param["key"]],
-                    values=installed_models,
-                    width=28,
-                )
-                model_combos.setdefault(param["key"], []).append(widget)
+            elif kind == "path":
+                widget = ttk.Frame(section)
+                path_entry = ttk.Entry(widget, textvariable=var_state[param["key"]], width=58)
+                path_entry.pack(side="left")
+                browse = ttk.Button(widget, text="Browse", command=lambda key=param["key"]: browse_gguf(key))
+                browse.pack(side="left", padx=(6, 0))
             elif kind == "phrases":
                 widget = tk.Text(
                     section,
@@ -577,9 +782,15 @@ def run_gui() -> int:
                 row=row + 1, column=0, columnspan=2, sticky="ew", pady=(0, 4)
             )
             help_labels.append((section, help_label))
-            if param["key"].startswith("API_"):
-                api_only_widgets.extend((name_label, widget, help_label))
-    refresh_picker()
+            if stage in list_sections:
+                inputs = [path_entry, browse] if kind == "path" else [widget]
+                row_widgets[param["key"]] = [name_label, help_label, *inputs]
+
+    refresh_boxes()
+    for param in cfg.EDITABLE_PARAMS:
+        if param["stage"] in boxes or param["kind"] == "path":
+            var_state[param["key"]].trace_add("write", refresh_boxes)
+
     # Fixed wraplength=720 clips help text when windowed; track each section
     # width so help re-wraps on resize instead of running off-screen. One
     # binding per section (not per row); initial pass runs after layout.
@@ -619,6 +830,9 @@ def run_gui() -> int:
     ).pack(side="left", padx=(4, 12))
 
     def do_save() -> None:
+        for param in cfg.EDITABLE_PARAMS:
+            if param["kind"] == "path":
+                var_state[param["key"]].set(clean_path(var_state[param["key"]].get()))
         values = collect_state()
         problems: list[str] = []
         for param in cfg.EDITABLE_PARAMS:
@@ -632,8 +846,6 @@ def run_gui() -> int:
                         float(values[key])
                 except (TypeError, ValueError):
                     problems.append(f"{key}: {values[key]!r} is not a valid {kind}")
-            elif kind == "backend" and str(values[key]).strip().lower() not in ("ollama", "llamacpp", "api"):
-                problems.append(f"{key}: choose ollama, llamacpp or api")
             elif kind == "choice" and values[key] not in param["choices"]:
                 problems.append(f"{key}: choose {' or '.join(param['choices'])}")
             elif kind == "model" and not values[key]:
@@ -654,9 +866,11 @@ def run_gui() -> int:
         if ok:
             log(f"[OK] {message}")
             status_var.set(f"Saved: {message}")
+            missing = [f"{stage}: {problem}" for stage, problem in open_problems.items() if problem]
             messagebox.showinfo(
                 "Pog_Engine",
-                "Saved. The next pipeline run will use these defaults.",
+                "Saved. The next pipeline run will use these defaults."
+                + ("\n\nStill needed before Step 5 can run:\n" + "\n".join(missing) if missing else ""),
                 parent=root,
             )
         else:

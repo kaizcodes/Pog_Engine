@@ -205,10 +205,10 @@ class StageTest(ServiceCase):
 
 
 class PickerTest(unittest.TestCase):
-    def test_local_backends_keep_the_familiar_rows(self):
+    def test_local_backends_show_the_ollama_rows(self):
         for backend in ("ollama", "llamacpp"):
             self.assertEqual(configure_models.picker_rows(backend, False, "llm", False),
-                             {"MODEL", "JUDGE_MODEL", "SCAN", "JUDGE_SERVICE"})
+                             {"LLM_BACKEND", "MODEL", "JUDGE_MODEL", "SCAN", "JUDGE_SERVICE"})
 
     def test_model_boxes_appear_once_the_key_is_saved(self):
         hidden = configure_models.picker_rows("api", False, "nace", False)
@@ -218,9 +218,63 @@ class PickerTest(unittest.TestCase):
         self.assertTrue({"NACE_MODEL", "NACE_PLAN"} <= configure_models.picker_rows("ollama", False, "nace", True))
         self.assertIn("JEV_MODEL", configure_models.picker_rows("ollama", False, "jev", True))
 
-    def test_a_judge_service_replaces_the_judge_model(self):
-        self.assertNotIn("JUDGE_MODEL", configure_models.picker_rows("ollama", False, "nace", True))
-        self.assertNotIn("API_JUDGE_MODEL", configure_models.picker_rows("api", True, "jev", True))
+    def test_rows_of_other_backends_go_dark(self):
+        llama, hosted = set(configure_models.LLAMA_KEYS), set(configure_models.API_OPTION_KEYS)
+        self.assertEqual(configure_models.unused_rows("ollama", "llm"), llama | hosted)
+        self.assertEqual(configure_models.unused_rows("api", "llm"), llama)
+        self.assertEqual(configure_models.unused_rows("llamacpp", "llm"), hosted | {"MODEL", "JUDGE_MODEL", "SCAN"})
+
+    def test_a_judge_service_darkens_the_judge_models(self):
+        for backend, row in (("ollama", "JUDGE_MODEL"), ("api", "API_JUDGE_MODEL"), ("llamacpp", "LLAMA_JUDGE_MODEL_PATH")):
+            self.assertNotIn(row, configure_models.unused_rows(backend, "llm"))
+            self.assertIn(row, configure_models.unused_rows(backend, "nace"))
+
+    def test_every_row_the_window_darkens_is_a_setting(self):
+        keys = {param["key"] for param in configure_models.cfg.EDITABLE_PARAMS} | {"SCAN"}
+        for backend in ("ollama", "llamacpp", "api"):
+            self.assertLessEqual(configure_models.unused_rows(backend, "jev"), keys)
+
+
+class BackendProblemTest(unittest.TestCase):
+    """The status next to the backend: what is still missing."""
+
+    def problem(self, api_key=True, installed=("a:1", "b:latest"), **values):
+        form = {"LLM_BACKEND": "ollama", "JUDGE_SERVICE": "llm", "MODEL": "a:1", "JUDGE_MODEL": "b",
+                "API_BASE_URL": "https://example.test/v1", "API_MODEL": "m", **values}
+        return configure_models.backend_problem(form, api_key, installed)
+
+    def test_ollama(self):
+        self.assertIsNone(self.problem())
+        self.assertIsNone(self.problem(installed=None))  # not scanned yet
+        self.assertIn("No Ollama models", self.problem(installed=[]))
+        self.assertIn("c:7", self.problem(JUDGE_MODEL="c:7"))
+        self.assertIsNone(self.problem(JUDGE_MODEL="c:7", JUDGE_SERVICE="nace"))
+
+    def test_hosted_api(self):
+        self.assertIsNone(self.problem(LLM_BACKEND="api"))
+        self.assertEqual(self.problem(LLM_BACKEND="api", api_key=False, API_MODEL=""), "Save an API key")
+        self.assertIn("API_MODEL", self.problem(LLM_BACKEND="api", API_MODEL=""))
+        self.assertIn("https", self.problem(LLM_BACKEND="api", API_BASE_URL="http://example.test", api_key=False))
+
+    def test_llama_cpp(self):
+        with tempfile.TemporaryDirectory() as folder:
+            model = Path(folder) / "model.gguf"
+            model.write_bytes(b"x")
+            self.assertIn("Choose a GGUF", self.problem(LLM_BACKEND="llamacpp"))
+            self.assertIsNone(self.problem(LLM_BACKEND="llamacpp", LLAMA_MODEL_PATH=f'"{model}"'))
+            self.assertIn("gone.gguf", self.problem(
+                LLM_BACKEND="llamacpp", LLAMA_MODEL_PATH=str(model), LLAMA_JUDGE_MODEL_PATH="C:\\x\\gone.gguf"))
+
+    def test_a_pasted_windows_path_survives_saving(self):
+        with tempfile.TemporaryDirectory() as folder:
+            copy = Path(folder) / "saved_config.py"
+            copy.write_bytes(Path(configure_models.cfg.__file__).read_bytes())
+            path = configure_models.clean_path('"C:\\Users\\me\\new\\model.gguf" ')
+            saved, _message = configure_models.cfg.apply_config_values({"LLAMA_MODEL_PATH": path}, str(copy))
+            self.assertTrue(saved)
+            settings = {"__file__": str(copy), "__name__": "saved_config"}
+            exec(compile(copy.read_text(encoding="utf-8"), str(copy), "exec"), settings)
+            self.assertEqual(settings["LLAMA_MODEL_PATH"], "C:/Users/me/new/model.gguf")
 
 
 if __name__ == "__main__":

@@ -180,12 +180,12 @@ class NoKeySettingTest(unittest.TestCase):
             for name in (param["key"], param["env"]):
                 self.assertIsNone(secret.search(name), name)
 
-    def test_api_rows_sit_in_the_picker_or_with_the_backend_row(self):
+    def test_api_rows_sit_with_the_backend_or_in_their_own_section(self):
         rows = {param["key"]: param for param in cfg.EDITABLE_PARAMS}
         for key, env in API_SETTINGS.items():
             self.assertEqual(rows[key]["env"], env)
-            in_picker = key in ("API_BASE_URL", "API_MODEL", "API_JUDGE_MODEL")
-            self.assertEqual(rows[key]["stage"], "Models" if in_picker else rows["LLM_BACKEND"]["stage"])
+            with_backend = key in ("API_BASE_URL", "API_MODEL", "API_JUDGE_MODEL")
+            self.assertEqual(rows[key]["stage"], rows["LLM_BACKEND"]["stage"] if with_backend else "Hosted API options")
 
 
 class FormTest(unittest.TestCase):
