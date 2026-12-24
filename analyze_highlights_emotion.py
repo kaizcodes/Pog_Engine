@@ -2335,6 +2335,8 @@ def run_judge_batch(pool, keep_n, judge_instructions, transcript_blocks_by_part=
     seen_timestamps = set()
 
     for line in result.splitlines():
+        if len(ranked) == keep_n:
+            break  # models often rank every row, and the pool must shrink
         line = line.strip()
 
         if not line:
@@ -2412,11 +2414,9 @@ def _judge_halving_round(pool, judge_batch_size, judge_instructions,
         if not batch_ranked:
             # If a batch fails to parse, fall back to its
             # top-scored candidates rather than losing the batch.
-            batch_ranked = sorted(batch, key=lambda x: x["Score"], reverse=True)
+            batch_ranked = sorted(batch, key=lambda x: x["Score"], reverse=True)[:keep_n]
 
-        # Models often rank every row they were given; keep only the top half
-        # or the pool never shrinks.
-        survivors.extend(batch_ranked[:keep_n])
+        survivors.extend(batch_ranked)
 
     return survivors
 
@@ -2429,7 +2429,7 @@ def run_judge_tournament(
 ):
     """Rank candidates in one or more comparative halving rounds."""
     if judge_batch_size is None:
-        judge_batch_size = JUDGE_BATCH_SIZE
+        judge_batch_size = max(2, JUDGE_BATCH_SIZE)  # a batch of one never shrinks
 
     highlights_by_score = sorted(judge_pool, key=lambda x: x["Score"], reverse=True)
     ranked = []
@@ -2458,15 +2458,11 @@ def run_judge_tournament(
             survivors = round1_survivors
             round_num = 2
             while len(survivors) > judge_batch_size:
-                pool_size = len(survivors)
                 survivors = _judge_halving_round(
                     survivors, judge_batch_size, judge_instructions,
                     transcript_blocks_by_part, round_num=round_num,
                 )
                 round_num += 1
-                # Batches of one keep their only row, so more rounds cannot help.
-                if len(survivors) >= pool_size:
-                    break
 
             ranked = run_judge_batch(
                 survivors,
