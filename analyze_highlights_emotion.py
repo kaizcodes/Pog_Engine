@@ -865,7 +865,7 @@ def export_preview_clips(stream_folder, highlights, before_seconds, after_second
         ]
 
         try:
-            subprocess.run(cmd, check=True, capture_output=True, text=True)
+            subprocess.run(cmd, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
             exported += 1
         except FileNotFoundError:
             print("[preview] ffmpeg not found on PATH; skipping preview clip export.")

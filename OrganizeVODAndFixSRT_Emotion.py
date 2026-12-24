@@ -193,7 +193,7 @@ def probe_audio_duration_seconds(audio_path: Path) -> float:
                 str(audio_path),
             ],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=60,
         )
     except FileNotFoundError as exc:
@@ -1495,7 +1495,21 @@ def split_srt_into_chunks(input_path: Path, chunk_minutes: int = DEFAULT_CHUNK_M
     return output_paths
 
 def batch_quote(path: Path | str) -> str:
-    return str(path).replace('"', '""')
+    """Text for between double quotes in a .bat file ("100% win" needs %%)."""
+    return str(path).replace('"', '""').replace("%", "%%")
+
+def write_bat(path: Path, content: str) -> None:
+    """Save a .bat file. VOD titles can hold any character; cmd.exe reads the
+    file in the PC's old code page unless it switches to UTF-8 first."""
+    if not content.isascii():
+        content = content.replace("@echo off\n", "@echo off\nchcp 65001 >nul\n", 1)
+    write_text_crlf(path, content, encoding="utf-8")
+
+def step_command(bat_path: Path | str, *args: str) -> str:
+    """Command line that runs a step .bat. /s plus the outer quotes keep a
+    title like Duo&Friends in one piece; "call" would split it at the &."""
+    quoted = " ".join(f'"{part}"' for part in (bat_path, *args))
+    return f'cmd.exe /d /s /c "{quoted}"'
 
 def count_audio_streams(video_path: Path) -> int | None:
     """How many audio streams video_path has, via ffprobe. Returns None if
@@ -1512,7 +1526,7 @@ def count_audio_streams(video_path: Path) -> int | None:
                 "-of", "json",
                 str(video_path),
             ],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return None
@@ -1542,7 +1556,7 @@ def make_extract_mic_bat_multitrack(target_folder: Path, base_name: str, video_s
     )
     return f'''@echo off
 echo This VOD has separate game/mic audio tracks - extracting and gating/
-echo normalizing the mic track (track index 1) from {base_name}{video_suffix} ...
+echo normalizing the mic track (track index 1) from "{batch_quote(base_name + video_suffix)}" ...
 if not exist "{batch_quote(step1_dir)}" mkdir "{batch_quote(step1_dir)}"
 ffmpeg -i "{batch_quote(video_path)}" -map 0:a:1 -ar 16000 -ac 1 -af "{audio_filters}" "{batch_quote(wav_path)}"
 if errorlevel 1 (
@@ -1553,7 +1567,7 @@ if errorlevel 1 (
     exit /b 1
 )
 echo.
-echo Step 1a complete: mic audio extracted to {mic_wav_name}
+echo Step 1a complete: mic audio extracted to "{batch_quote(mic_wav_name)}"
 echo Step 1b/1c: splitting and saving all mic audio chunks...
 python -u "{batch_quote(organizer_script)}" --prepare-audio-chunks "{batch_quote(wav_path)}" --no-pause
 if errorlevel 1 (
@@ -1600,15 +1614,15 @@ echo This VOD has one merged audio track (Twitch-style).
 echo Step 1 will extract the full mix, split it for Demucs, separate each
 echo chunk, save the separated mic chunks, combine and render the mic track,
 echo then split the rendered track for Whisper.
-echo The full mix remains available as {mixed_wav_name}.
+echo The full mix remains available as "{batch_quote(mixed_wav_name)}".
 echo.
 if not exist "{batch_quote(step1_dir)}" mkdir "{batch_quote(step1_dir)}"
 if exist "{batch_quote(mixed_wav_path)}" (
-    echo Found existing extracted full mix: {mixed_wav_name}
+    echo Found existing extracted full mix: "{batch_quote(mixed_wav_name)}"
     echo Reusing it and skipping full-mix extraction.
     goto isolate_vocals
 )
-echo Step 1a: extracting full mix from {base_name}{video_suffix} ...
+echo Step 1a: extracting full mix from "{batch_quote(base_name + video_suffix)}" ...
 ffmpeg -y -i "{batch_quote(video_path)}" -map 0:a:0 -ar 44100 -ac 2 -f w64 "{batch_quote(mixed_wav_path)}"
 if errorlevel 1 (
     echo.
@@ -1637,9 +1651,9 @@ if errorlevel 1 (
     exit /b 1
 )
 echo.
-echo Step 1d: mic chunks saved in {mic_chunk_dir_name}
-echo Step 1e: Demucs-separated mic audio combined into {combined_wav_name}
-echo Step 1f: rendering the isolated mic track to {mic_wav_name} is complete.
+echo Step 1d: mic chunks saved in "{batch_quote(mic_chunk_dir_name)}"
+echo Step 1e: Demucs-separated mic audio combined into "{batch_quote(combined_wav_name)}"
+echo Step 1f: rendering the isolated mic track to "{batch_quote(mic_wav_name)}" is complete.
 echo Step 1g: splitting the rendered mic track into Whisper chunks...
 python -u "{batch_quote(organizer_script)}" --prepare-audio-chunks "{batch_quote(mic_wav_path)}" --no-pause
 if errorlevel 1 (
@@ -1672,7 +1686,7 @@ if "%~1"=="" (
     exit /b 1
 )
 
-set AUDIO=%~1
+set "AUDIO=%~1"
 
 echo Step 2a: running Whisper on each saved audio chunk...
 echo Whisper model settings are loaded from the organizer script.
@@ -1688,7 +1702,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo Step 2b complete: all chunk SRTs stitched into %~n1.srt
+echo Step 2b complete: all chunk SRTs stitched into "%~n1.srt"
 echo Next: drag the .srt file onto 3_FixSRT.bat
 if not "%RUN_ALL%"=="1" pause
 exit /b 0
@@ -1800,9 +1814,9 @@ if "%~1"=="" (
     exit /b 1
 )
 
-set SRT=%~1
+set "SRT=%~1"
 
-echo {progress_message}: %~nx1
+echo {progress_message}: "%~nx1"
 echo.
 python "{batch_quote(script_path)}" {command} "%SRT%"{out_dir_line} --no-pause
 
@@ -4307,14 +4321,17 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
             if step.pass_input:
                 args.append(str(input_path))
 
-        command = ["cmd.exe", "/d", "/c", "call", str(step_path), *args]
+        command = step_command(step_path, *args)
         env = os.environ.copy()
         env["RUN_ALL"] = "1"
         # Keep every child Python process line-buffered even when the GUI is
         # launched with pythonw and the batch process has no console window.
         env["PYTHONUNBUFFERED"] = "1"
+        # The output is read as UTF-8 below; without this, printing a title
+        # that the PC's code page lacks would crash the step.
+        env["PYTHONIOENCODING"] = "utf-8"
         events.put(("detail", (index, f"Subprocess: {step.bat_name}\nCommand started; live output is being forwarded below.")))
-        events.put(("log", f"[LIVE] Starting subprocess: {' '.join(command)}\n"))
+        events.put(("log", f"[LIVE] Starting subprocess: {command}\n"))
 
         try:
             process = subprocess.Popen(
@@ -4795,7 +4812,7 @@ def organize_video(video_file: Path) -> Path:
 
     for name, content in bat_files.items():
         out_path = step5_dir / name if name.startswith("5") and name[1].isalpha() else target_folder / name
-        write_text_crlf(out_path, content, encoding="ascii")
+        write_bat(out_path, content)
 
     print(f"Created helper scripts in '{target_folder}':")
     if is_single_track:
