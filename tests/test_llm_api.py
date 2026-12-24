@@ -66,7 +66,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def reset_usage():
-    llm_api.USAGE.update(requests=0, prompt_tokens=0, completion_tokens=0, cost=0.0, blocked=0)
+    llm_api.USAGE.update(requests=0, prompt_tokens=0, cached_tokens=0, completion_tokens=0,
+                         cost=0.0, blocked=0, reused_replies=0)
 
 
 class Base(unittest.TestCase):
@@ -189,7 +190,109 @@ class BodyTests(unittest.TestCase):
                     **self.common, "max_tokens": 8100, "reasoning_effort": "medium"})
 
 
+class SharedTextTests(unittest.TestCase):
+    """Text several calls have in common must lead, or no provider can reuse it."""
+
+    def body(self, url, model, **kwargs):
+        messages = [{"role": "user", "content": "QUESTION"}]
+        return llm_api._build_body(url, model, messages, 100, shared="TRANSCRIPT", **kwargs)
+
+    def test_openai_marks_the_shared_text_and_caches_nothing_else(self):
+        for url, model in [("https://api.openai.com/v1", "gpt-6-luna"),
+                           ("https://openrouter.ai/api/v1", "openai/gpt-6.1-terra")]:
+            with self.subTest(url=url):
+                body = self.body(url, model)
+                self.assertEqual(body["messages"], [{"role": "user", "content": [
+                    {"type": "text", "text": "TRANSCRIPT", "prompt_cache_breakpoint": {"mode": "explicit"}},
+                    {"type": "text", "text": "QUESTION"}]}])
+                self.assertEqual(body["prompt_cache_options"], {"mode": "explicit"})
+
+    def test_one_off_prompts_do_not_pay_the_cache_write_price(self):
+        body = llm_api._build_body("https://api.openai.com/v1", "gpt-6-luna", MESSAGES, 100)
+        self.assertEqual(body["prompt_cache_options"], {"mode": "explicit"})
+        self.assertNotIn("prompt_cache_breakpoint", str(body["messages"]))
+
+    def test_claude_on_openrouter(self):
+        content = self.body("https://openrouter.ai/api/v1", "anthropic/claude-haiku-5.5")["messages"][0]["content"]
+        self.assertEqual(content[0]["cache_control"], {"type": "ephemeral"})
+
+    def test_models_and_hosts_without_cache_controls_get_plain_text(self):
+        for url, model in [("https://api.openai.com/v1", "gpt-5.5"), ("https://api.openai.com/v1", "gpt-4.1-mini"),
+                           ("https://openrouter.ai/api/v1", "qwen/qwen3.5-9b"),
+                           ("https://api.deepseek.com", "gpt-6-luna")]:
+            with self.subTest(model=model):
+                body = self.body(url, model)
+                self.assertEqual(body["messages"], [{"role": "user", "content": "TRANSCRIPT\n\nQUESTION"}])
+                self.assertNotIn("prompt_cache_options", body)
+
+    def test_flex_is_sent_to_openai_only(self):
+        self.assertEqual(self.body("https://api.openai.com/v1", "gpt-6-luna", flex=True)["service_tier"], "flex")
+        self.assertNotIn("service_tier", self.body("https://openrouter.ai/api/v1", "openai/gpt-6-luna", flex=True))
+
+
+class SavedReplyTests(ServerCase):
+    def setUp(self):
+        super().setUp()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = os.path.join(folder.name, "api_replies")
+
+    def files(self):
+        return os.listdir(self.folder) if os.path.isdir(self.folder) else []
+
+    def test_the_same_question_is_paid_for_once(self):
+        self.script((200, completion("answer")))
+        first = self.chat(replies_dir=self.folder)
+        self.assertEqual(self.chat(replies_dir=self.folder), first)
+        self.assertEqual(len(self.server.seen), 1)
+        self.assertEqual((llm_api.USAGE["requests"], llm_api.USAGE["reused_replies"]), (1, 1))
+
+    def test_a_different_question_is_asked(self):
+        self.script((200, completion("one")), (200, completion("two")))
+        self.assertEqual(self.chat(replies_dir=self.folder).text, "one")
+        self.assertEqual(self.chat(replies_dir=self.folder, effort="low").text, "two")
+
+    def test_forced_run_asks_again_and_updates_the_saved_reply(self):
+        self.script((200, completion("old")), (200, completion("new")))
+        self.chat(replies_dir=self.folder)
+        self.assertEqual(self.chat(replies_dir=self.folder, reuse=False).text, "new")
+        self.assertEqual(self.chat(replies_dir=self.folder).text, "new")
+
+    def test_blocked_empty_and_cut_off_replies_are_not_saved(self):
+        self.script((200, completion("x", "content_filter")), (200, completion("")),
+                    (200, completion("half an ans", "length")))
+        for _ in range(3):
+            self.chat(replies_dir=self.folder)
+        self.assertEqual(self.files(), [])
+
+    def test_saved_file_holds_neither_key_nor_prompt(self):
+        self.script((200, completion(f"echo {KEY}")))
+        self.chat(replies_dir=self.folder)
+        [name] = self.files()
+        with open(os.path.join(self.folder, name), encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertNotIn(KEY, text)
+        self.assertNotIn(MESSAGES[-1]["content"], text)
+
+    def test_damaged_file_means_asking_again(self):
+        self.script((200, completion("a")), (200, completion("b")))
+        self.chat(replies_dir=self.folder)
+        [name] = self.files()
+        with open(os.path.join(self.folder, name), "w", encoding="utf-8") as handle:
+            handle.write("{broken")
+        self.assertEqual(self.chat(replies_dir=self.folder).text, "b")
+
+
 class RequestTests(ServerCase):
+    def test_no_room_in_flex_falls_back_to_the_normal_price(self):
+        real = llm_api._build_body
+        with mock.patch.object(llm_api, "_build_body",
+                               lambda *a, **k: {**real(*a, **k), "service_tier": "flex"}):
+            self.script((429, error_body("busy", code="flex_unavailable")), (200, completion("ok")))
+            self.assertEqual(self.chat().text, "ok")
+        self.assertEqual([seen["body"].get("service_tier") for seen in self.server.seen], ["flex", None])
+        self.assertEqual(self.waits, [])
+
     def test_success(self):
         self.script((200, completion("hi there", usage={
             "prompt_tokens": 11, "completion_tokens": 3, "cost": 0.25})))
@@ -199,11 +302,13 @@ class RequestTests(ServerCase):
             "body": {"model": "some-model", "messages": MESSAGES, "stream": False,
                      "max_tokens": 100, "temperature": 0}}])
         self.assertEqual(llm_api.USAGE, {"requests": 1, "prompt_tokens": 11,
-                                         "completion_tokens": 3, "cost": 0.25, "blocked": 0})
+                                         "cached_tokens": 0, "completion_tokens": 3,
+                                         "cost": 0.25, "blocked": 0, "reused_replies": 0})
 
     def test_usage_adds_up_and_ignores_junk(self):
         self.script(
-            (200, completion(usage={"prompt_tokens": 5, "completion_tokens": 2, "cost": 0.5})),
+            (200, completion(usage={"prompt_tokens": 5, "completion_tokens": 2, "cost": 0.5,
+                                    "prompt_tokens_details": {"cached_tokens": 4}})),
             (200, completion(usage={"prompt_tokens": "9", "completion_tokens": None})),
             (200, completion(usage="none")),
             (200, completion(usage={"prompt_tokens": 1, "completion_tokens": 1})),
@@ -211,7 +316,8 @@ class RequestTests(ServerCase):
         for _ in range(4):
             self.chat()
         self.assertEqual(llm_api.USAGE, {"requests": 4, "prompt_tokens": 6,
-                                         "completion_tokens": 3, "cost": 0.5, "blocked": 0})
+                                         "cached_tokens": 4, "completion_tokens": 3,
+                                         "cost": 0.5, "blocked": 0, "reused_replies": 0})
 
     def test_list_content(self):
         parts = [{"type": "text", "text": "one "}, {"type": "thinking", "text": "hidden"},

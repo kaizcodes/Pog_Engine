@@ -64,7 +64,7 @@ from pipeline_config import (
     RUN_INFO_FILENAME, RUN_HISTORY_FILENAME,
     ollama_base_url, ollama_is_reachable, ollama_not_ready_message,
     llm_is_reachable, llm_not_ready_message,
-    API_BASE_URL, API_REASONING_EFFORT, API_MAX_REQUESTS, active_models,
+    API_BASE_URL, API_REASONING_EFFORT, API_MAX_REQUESTS, API_FLEX, active_models,
 )
 MODEL, JUDGE_MODEL = active_models()
 
@@ -90,11 +90,18 @@ CALL_STATS = {"ollama_calls": 0, "ollama_seconds": 0.0, "ollama_retries": 0}
 AUDIO_SCAN_STATS = {"candidates_found": 0, "candidates_kept": 0}
 # llm_api.USAGE is never reset here (llm_api enforces API_MAX_REQUESTS against
 # it), so this remembers how much of it record_stage_stats() already folded.
-API_USAGE_KEYS = ("requests", "prompt_tokens", "completion_tokens", "cost")
+API_USAGE_KEYS = ("requests", "prompt_tokens", "cached_tokens", "completion_tokens", "cost", "reused_replies")
 _API_USAGE_RECORDED = dict.fromkeys(API_USAGE_KEYS, 0)
-# Blocked or empty hosted replies in a row; see ollama_generate().
+# Useless hosted replies in a row; see ollama_generate(). "Nothing found" is a
+# valid answer for a quiet part, so once a model has answered, only blocked
+# replies count.
 API_EMPTY_REPLY_LIMIT = 3
 _API_EMPTY_REPLIES = 0
+_API_HAS_ANSWERED = False
+# Finished hosted replies of this VOD, so a stopped or repeated run does not pay
+# for them again. main() sets both; a forced --stage run always asks again.
+_API_REPLIES_DIR = None
+_API_REUSE_REPLIES = True
 
 # --- Managed llama-server (llamacpp two-model hot-swap) --------------------
 _LLAMA_PROC: subprocess.Popen | None = None
@@ -477,8 +484,9 @@ def record_stage_stats(stream_folder, stage_name, stage_seconds):
         cost = f"${usage['cost']:.4f}" if usage["cost"] else "not reported"
         print(
             f"[{stage_name}] Hosted API usage: {usage['requests']} request(s), "
-            f"{usage['prompt_tokens']} prompt + {usage['completion_tokens']} completion tokens, "
-            f"cost {cost}"
+            f"{usage['prompt_tokens']} prompt ({usage['cached_tokens']} at the cached price) + "
+            f"{usage['completion_tokens']} completion tokens, cost {cost}, "
+            f"{usage['reused_replies']} saved reply/replies reused"
         )
     print(f"[{stage_name}] Stage finished in {stage_seconds:.1f}s")
 
@@ -765,14 +773,22 @@ def ollama_generate(payload, timeout, url=None):
     that call sites catching Exception cannot checkpoint a failed paid stage.
     """
     if LLM_BACKEND == "api":
-        global _API_EMPTY_REPLIES
+        global _API_EMPTY_REPLIES, _API_HAS_ANSWERED
         llm_api = _llm_api()
         start = time.time()
+        messages, shared = payload["messages"], None
+        if messages[-1]["content"].startswith("<transcript>"):
+            # Discovery asks several questions about the same part. Transcript
+            # first, question last lets the provider reuse it at a lower price.
+            shared = messages[-1]["content"]
+            messages = [{"role": "user", "content": messages[0]["content"]}]
         try:
             reply = llm_api.chat(
-                API_BASE_URL, payload["model"], payload["messages"],
+                API_BASE_URL, payload["model"], messages,
                 (payload.get("options") or {}).get("num_predict"),
                 effort=API_REASONING_EFFORT, max_requests=API_MAX_REQUESTS,
+                shared=shared, flex=API_FLEX, timeout=900 if API_FLEX else 600,
+                replies_dir=_API_REPLIES_DIR, reuse=_API_REUSE_REPLIES,
             )
         except llm_api.ApiError as exc:
             print(f"     [ERROR] Hosted API call failed: {' '.join(str(exc).split())}")
@@ -781,14 +797,16 @@ def ollama_generate(payload, timeout, url=None):
         CALL_STATS["ollama_calls"] += 1
         CALL_STATS["ollama_seconds"] += time.time() - start
         if reply.blocked or not content.strip():
-            _API_EMPTY_REPLIES += 1
             print(f"     [!] Hosted API returned {'a blocked' if reply.blocked else 'an empty'} reply")
+            if reply.blocked or not _API_HAS_ANSWERED:
+                _API_EMPTY_REPLIES += 1
             if _API_EMPTY_REPLIES >= API_EMPTY_REPLY_LIMIT:
                 print(f"     [ERROR] {_API_EMPTY_REPLIES} blocked or empty replies in a row; stopping this stage.")
                 raise SystemExit(1)
             content = ""
         else:
             _API_EMPTY_REPLIES = 0
+            _API_HAS_ANSWERED = True
         return _LlamaShimResponse({"message": {"content": content}})
     if LLM_BACKEND == "llamacpp":
         is_chat = "messages" in payload
@@ -3248,7 +3266,10 @@ def main():
 
     # Before any checkpoint is touched, export included: its stats need it too.
     if LLM_BACKEND == "api":
+        global _API_REPLIES_DIR, _API_REUSE_REPLIES
         _llm_api()
+        _API_REPLIES_DIR = os.path.join(step_subdir(stream_folder, 5), "api_replies")
+        _API_REUSE_REPLIES = args.stage is None
 
     # Export needs no LLM, so a forced --stage export (5f) must run even when
     # the LLM server is down; every other path still requires the server (or

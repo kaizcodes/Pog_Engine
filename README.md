@@ -118,6 +118,11 @@ You can set a `POG_API_KEY` environment variable instead of saving the key. If y
 
 **Cost:** about $0.10 or less for a 5-hour VOD on `gpt-6-luna` at December 2026 prices. Other models can cost a lot more. Check the current prices, and set a spending limit with your provider.
 
+To keep it low, Pog Engine:
+- Sends each transcript part once at full price. The next passes reuse it at the provider's cached price, where the provider supports it.
+- Saves finished replies in `step5_analyze_highlights/api_replies`. If you stop a run and start it again, you don't pay for them twice. Delete that folder to ask the model again.
+- Can use OpenAI's **flex** tier, which is half price but slower. Turn on `API_FLEX` in the configurator for overnight runs.
+
 **Your key:** **Save key** stores it in Windows Credential Manager. Other programs running under your Windows account could read it.
 
 **Your privacy:**

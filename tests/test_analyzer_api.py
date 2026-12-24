@@ -58,6 +58,8 @@ class FakeChat:
         llm_api.USAGE["prompt_tokens"] += 100
         llm_api.USAGE["completion_tokens"] += 10
         llm_api.USAGE["cost"] += 0.001
+        if kwargs.get("shared"):  # sent as one message, shared text first
+            messages = [{"role": "user", "content": kwargs["shared"] + messages[-1]["content"]}]
         return self.replies(messages)
 
 
@@ -66,7 +68,8 @@ def patch_analyzer(backend="api", **extra):
         LLM_BACKEND=backend, MODEL="test-model", JUDGE_MODEL="test-judge",
         API_BASE_URL="https://api.example.test/v1", API_REASONING_EFFORT="none",
         API_MAX_REQUESTS=300, AUDIO_SCAN_ENABLED=False, EMOTION_ENABLED=False,
-        EXPORT_PREVIEW_CLIPS=False, _API_EMPTY_REPLIES=0,
+        EXPORT_PREVIEW_CLIPS=False, _API_EMPTY_REPLIES=0, _API_HAS_ANSWERED=False,
+        _API_REPLIES_DIR=None, _API_REUSE_REPLIES=True, API_FLEX=False,
     )
     values.update(extra)
     return mock.patch.multiple(analyzer, **values)
@@ -107,8 +110,7 @@ class AnalyzerTestCase(unittest.TestCase):
         self.out = io.StringIO()
         # Every test starts from zero usage and leaves the real counters alone.
         for patcher in (
-            mock.patch.dict(llm_api.USAGE, {"requests": 0, "prompt_tokens": 0,
-                                            "completion_tokens": 0, "cost": 0.0}),
+            mock.patch.dict(llm_api.USAGE, dict.fromkeys(llm_api.USAGE, 0)),
             mock.patch.dict(analyzer._API_USAGE_RECORDED,
                             dict.fromkeys(analyzer.API_USAGE_KEYS, 0)),
             mock.patch.dict(analyzer.CALL_STATS, {"ollama_calls": 0, "ollama_seconds": 0.0,
@@ -186,6 +188,22 @@ class FailClosedTests(AnalyzerTestCase):
         self.assertEqual(raised.exception.code, 1)
         self.assertEqual(self.out.getvalue().count("[ERROR]"), 1)
 
+    def test_quiet_parts_do_not_stop_a_model_that_has_answered(self):
+        self.use()
+        replies = iter([llm_api.Reply("fine", "stop", False)] + [llm_api.Reply("", "stop", False)] * 6)
+        self.chat(lambda messages: next(replies))
+        self.assertEqual([self.ask() for _ in range(7)], ["fine"] + [""] * 6)
+
+    def test_blocked_replies_stop_even_after_a_good_one(self):
+        self.use()
+        blocked = llm_api.Reply("", "content_filter", True)
+        replies = iter([llm_api.Reply("fine", "stop", False), blocked, blocked, blocked])
+        self.chat(lambda messages: next(replies))
+        for _ in range(3):
+            self.ask()
+        with self.assertRaises(SystemExit):
+            self.ask()
+
     def test_one_blocked_reply_does_not_stop_and_a_good_one_resets(self):
         self.use()
         blocked = llm_api.Reply("", "content_filter", True)
@@ -206,6 +224,30 @@ class FailClosedTests(AnalyzerTestCase):
 
 
 class ApiArmTests(AnalyzerTestCase):
+    def test_discovery_passes_share_the_transcript(self):
+        self.use()
+        make_stream_folder(self.folder)
+        fake = self.chat()
+        analyzer.run_stage_discovery(self.folder)
+        shared = [call[4]["shared"] for call in fake.calls]
+        self.assertEqual(len(shared), 3)
+        self.assertEqual(len(set(shared)), 1)
+        self.assertTrue(shared[0].startswith("<transcript>"))
+        questions = [call[2] for call in fake.calls]
+        self.assertEqual([q[0]["content"] for q in questions], [p[0] for p in analyzer.PROMPTS])
+
+    def test_replies_are_saved_with_the_vod_and_forced_stages_ask_again(self):
+        make_stream_folder(self.folder)
+        self.patch(llm_api, "readiness_problem", return_value=None)
+        for argv, reuse in ((["a", self.folder], True), (["a", self.folder, "--stage", "discovery"], False)):
+            with self.subTest(argv=argv[2:]):
+                self.use()
+                fake = self.chat()
+                self.patch(sys, "argv", new=argv)
+                analyzer.main()
+                folder = os.path.join(analyzer.step_subdir(os.path.abspath(self.folder), 5), "api_replies")
+                self.assertEqual({(call[4]["replies_dir"], call[4]["reuse"]) for call in fake.calls}, {(folder, reuse)})
+
     def test_call_passes_the_settings_to_llm_api(self):
         self.use(API_REASONING_EFFORT="low", API_MAX_REQUESTS=7)
         fake = self.chat()
@@ -213,7 +255,8 @@ class ApiArmTests(AnalyzerTestCase):
         analyzer.ollama_generate(
             {"model": "m", "messages": messages, "options": {"num_predict": 42}}, timeout=1)
         self.assertEqual(fake.calls, [("https://api.example.test/v1", "m", messages, 42,
-                                       {"effort": "low", "max_requests": 7})])
+                                       {"effort": "low", "max_requests": 7, "shared": None, "flex": False,
+                                        "timeout": 600, "replies_dir": None, "reuse": True})])
         self.assertEqual(analyzer.CALL_STATS["ollama_calls"], 1)
 
     def test_full_run_never_contacts_a_local_server(self):

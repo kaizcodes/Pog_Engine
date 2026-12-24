@@ -5,6 +5,8 @@ never written to a file, and no ApiError message ever holds it.
 """
 
 import ctypes
+import hashlib
+import json
 import os
 import re
 import sys
@@ -16,7 +18,8 @@ from urllib.parse import urlsplit
 import requests
 
 KEY_ENV = "POG_API_KEY"
-USAGE = {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "cost": 0.0, "blocked": 0}
+USAGE = {"requests": 0, "prompt_tokens": 0, "cached_tokens": 0, "completion_tokens": 0, "cost": 0.0,
+         "blocked": 0, "reused_replies": 0}
 
 _OPENAI_HOST = "api.openai.com"
 _OPENROUTER_HOST = "openrouter.ai"
@@ -216,9 +219,33 @@ def _proxies(url):
     return {"http": None, "all": None} if url.startswith("http://") else None
 
 
-def _build_body(base_url, model, messages, max_tokens, effort="none"):
+def _has_cache_controls(model):
+    """GPT-5.6 and later bill cache writes at 1.25x and let a request choose what to cache."""
+    match = re.search(r"\bgpt-(\d+)(?:\.(\d+))?", model)
+    return bool(match) and (int(match[1]), int(match[2] or 0)) >= (5, 6)
+
+
+def _cached_messages(host, model, shared, instructions):
+    """One user message: text that several calls share first, then what differs.
+
+    Providers reuse a prompt only from its start, so the shared part must lead.
+    """
+    marker = None
+    if host in (_OPENAI_HOST, _OPENROUTER_HOST) and _has_cache_controls(model):
+        marker = {"prompt_cache_breakpoint": {"mode": "explicit"}}
+    elif host == _OPENROUTER_HOST and model.startswith("anthropic/"):
+        marker = {"cache_control": {"type": "ephemeral"}}
+    if marker is None:  # plain text: cached automatically where the host supports it
+        return [{"role": "user", "content": f"{shared}\n\n{instructions}"}]
+    return [{"role": "user", "content": [{"type": "text", "text": shared, **marker},
+                                         {"type": "text", "text": instructions}]}]
+
+
+def _build_body(base_url, model, messages, max_tokens, effort="none", shared=None, flex=False):
     """Return the request body for this host. Pure: sends nothing."""
     host = _hostname(base_url)
+    if shared:
+        messages = _cached_messages(host, model, shared, messages[-1]["content"])
     effort = effort or "none"
     reasoning = effort != "none"
     limit = max_tokens + _REASONING_ALLOWANCE if reasoning else max_tokens
@@ -234,6 +261,11 @@ def _build_body(base_url, model, messages, max_tokens, effort="none"):
             body["reasoning_effort"] = effort
     if not reasoning:
         body["temperature"] = 0
+    if host in (_OPENAI_HOST, _OPENROUTER_HOST) and _has_cache_controls(model):
+        # Cache only the marked text; by default every prompt pays the write price.
+        body["prompt_cache_options"] = {"mode": "explicit"}
+    if flex and host == _OPENAI_HOST:
+        body["service_tier"] = "flex"
     return body
 
 
@@ -329,6 +361,10 @@ def _add_usage(data):
         value = usage.get(name)
         if type(value) in (int, float) and 0 <= value < 1e15:
             USAGE[name] += value
+    details = usage.get("prompt_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    if type(cached) is int and 0 <= cached < 1e15:
+        USAGE["cached_tokens"] += cached
 
 
 def _retry_delay(retry_after, attempt):
@@ -358,15 +394,55 @@ def _post(url, body, key, timeout):
     return response, None, False
 
 
+def _saved_reply_path(replies_dir, base, body):
+    # service_tier changes the price, not the question.
+    question = {name: value for name, value in body.items() if name != "service_tier"}
+    text = json.dumps([base, question], sort_keys=True)
+    return os.path.join(replies_dir, hashlib.sha256(text.encode("utf-8")).hexdigest()[:32] + ".json")
+
+
+def _load_saved_reply(path):
+    try:
+        with open(path, encoding="utf-8") as file:
+            saved = json.load(file)
+        return Reply(saved["text"], saved["finish_reason"], False)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _save_reply(path, reply):
+    """Best effort: failing to save only means paying again next time."""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as file:
+            json.dump({"text": reply.text, "finish_reason": reply.finish_reason}, file)
+        os.replace(path + ".tmp", path)
+    except OSError:
+        pass
+
+
 def chat(base_url, model, messages, max_tokens, *, effort="none", timeout=600,
-         max_requests=300, sleep=time.sleep):
-    """Send one chat completion and return a Reply; raise ApiError when it cannot."""
+         max_requests=300, sleep=time.sleep, shared=None, flex=False,
+         replies_dir=None, reuse=True):
+    """Send one chat completion and return a Reply; raise ApiError when it cannot.
+
+    shared: long text that several calls have in common. It goes in front of the
+    last message, where providers can reuse it at a lower price.
+    replies_dir: finished replies are saved here (never the prompt or the key), and
+    the same question is answered from there without a request if reuse is true.
+    """
     base = validate_base_url(base_url)
     key = load_key(base)
     if not key:
         raise ApiError(f"No API key for {host_of(base)}; save one in the settings window or set {KEY_ENV}")
     url = base + "/chat/completions"
-    body = _build_body(base, model, messages, max_tokens, effort)
+    body = _build_body(base, model, messages, max_tokens, effort, shared, flex)
+    saved_path = _saved_reply_path(replies_dir, base, body) if replies_dir else None
+    if saved_path and reuse:
+        saved = _load_saved_reply(saved_path)
+        if saved:
+            USAGE["reused_replies"] += 1
+            return saved
 
     for attempt in range(1, _MAX_ATTEMPTS + 1):
         if USAGE["requests"] >= max_requests:
@@ -402,8 +478,11 @@ def chat(base_url, model, messages, max_tokens, *, effort="none", timeout=600,
                 if not reply.text.strip() and reply.finish_reason == "length":
                     raise ApiError("The model used its whole output budget before answering; set "
                                    "API_REASONING_EFFORT to none or pick another model")
-                return Reply(reply.text.replace(key, "[key redacted]"),
-                             reply.finish_reason.replace(key, "[key redacted]"), False)
+                reply = Reply(reply.text.replace(key, "[key redacted]"),
+                              reply.finish_reason.replace(key, "[key redacted]"), False)
+                if saved_path and reply.text.strip() and reply.finish_reason != "length":
+                    _save_reply(saved_path, reply)
+                return reply
 
             if status == 200 and error is None:
                 failure = "unreadable reply"
@@ -411,6 +490,8 @@ def chat(base_url, model, messages, max_tokens, *, effort="none", timeout=600,
                 if status == 200:
                     status = _status_of(error.get("code"))
                 detail = _provider_message(data, error, key)
+                if "flex_unavailable" in words and body.pop("service_tier", None):
+                    continue  # not billed; ask again at the normal price
                 if "insufficient_quota" in words:
                     raise ApiError("The API account is out of quota (insufficient_quota); "
                                    "check its billing")

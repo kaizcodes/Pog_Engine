@@ -143,6 +143,9 @@ API_REASONING_EFFORT = os.environ.get("HIGHLIGHT_API_REASONING_EFFORT", "none")
 # Normalised here for every reader; a blank saved field (None) means "none".
 API_REASONING_EFFORT = (API_REASONING_EFFORT or "").strip().lower() or "none"
 API_MAX_REQUESTS = _env_int("HIGHLIGHT_API_MAX_REQUESTS", 300)
+# OpenAI's flex tier: half price, slower, not offered for every model. When it
+# has no room, that request is sent again at the normal price.
+API_FLEX = _env_bool("HIGHLIGHT_API_FLEX", False)
 
 
 def active_models() -> tuple[str, str]:
@@ -457,6 +460,9 @@ EDITABLE_PARAMS = [
     {"key": "API_MAX_REQUESTS", "env": "HIGHLIGHT_API_MAX_REQUESTS", "kind": "int", "stage": "LLM backend",
      "label": "Hosted API request cap (API_MAX_REQUESTS)",
      "help": "The run stops instead of sending more paid requests than this. Only used when LLM_BACKEND is api."},
+    {"key": "API_FLEX", "env": "HIGHLIGHT_API_FLEX", "kind": "bool", "stage": "LLM backend",
+     "label": "OpenAI flex tier (API_FLEX)",
+     "help": "Half price but slower; good for overnight runs. OpenAI only, and not for every model (gpt-6-luna supports it). Only used when LLM_BACKEND is api."},
     # --- General pipeline behavior ---
     {"key": "AUTO_SLEEP_AFTER_PIPELINE", "env": "AUTO_SLEEP_AFTER_PIPELINE", "kind": "bool", "stage": "General",
      "label": "Put PC to sleep after pipeline completes",
