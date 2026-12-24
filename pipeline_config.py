@@ -14,6 +14,13 @@ import requests
 import subprocess
 from pathlib import Path
 
+# AMD GPUs only (NVIDIA ignores it). By default MIOpen times several kernels on
+# first use, and on Windows a fast one can measure as 0 ms: "Error
+# [EvaluateInvokers] ... Invalid elapsed time". FAST skips that race. Demucs, one
+# 10-minute part on an RX 9070: first run 34 s instead of 62-80 s, later runs the
+# same 32 s. Set here because it must be in place before torch loads.
+os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
+
 
 def _env_int(name, default):
     return int(os.environ.get(name, default))
