@@ -155,7 +155,7 @@ def _probe_duration_seconds(input_wav: Path) -> float:
             str(input_wav),
         ],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8", errors="replace",
     )
     if result.returncode != 0:
         raise RuntimeError(f"ffprobe exited with code {result.returncode}")
