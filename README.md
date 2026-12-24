@@ -4,7 +4,7 @@
 
 Finish your stream, run Pog Engine, and get your best moments without scrubbing through hours of footage.
 
-**Fully offline by default.** The optional [hosted API mode](#using-a-hosted-api-instead-of-ollama-optional) and [hosted clip judge](#using-jev-or-nace-as-the-clip-judge-optional) send transcript text and generated titles to the provider you pick, never audio or video.
+**Fully offline by default.** The optional [hosted API mode](#using-a-hosted-api-instead-of-ollama-optional) and [hosted judge](#using-jev-or-nace-as-the-judge-optional) send transcript text and generated titles to the provider you pick, never audio or video.
 
 Built by solo content creator, for solo content creators & editors.
 
@@ -102,9 +102,9 @@ Transcription and emotion scoring still run on your PC. Only the LLM stages use 
 
 1. Get an API key from your provider and set a spending limit there
 2. Launch **ConfigurePogEngine.bat**
-3. In the **LLM backend** box, choose `api`. The llama.cpp settings go dark because they are not used
+3. In the **LLM backend** box, choose `api`. The **API keys** box appears below it
 4. Pick or type the address, paste your key and click **Save key**
-5. The model boxes appear. Type the model you want
+5. The model boxes unlock. Type the model you want, or keep the suggested one
 6. Click **Test**. It sends each model one tiny question, so you know the key and model work before a long run
 7. Click **Save to pipeline_config.py**
 
@@ -113,6 +113,7 @@ Example values:
 | Provider | Address | Model |
 |---|---|---|
 | OpenAI | `https://api.openai.com/v1` | `gpt-6-luna` |
+| Claude | `https://api.anthropic.com/v1` | `claude-haiku-5-5` |
 | OpenRouter | `https://openrouter.ai/api/v1` | `openai/gpt-6-luna` |
 
 You can set a `POG_API_KEY` environment variable instead of saving the key. If you have both, `POG_API_KEY` is used.
@@ -124,6 +125,8 @@ To keep it low, Pog Engine:
 - Saves finished replies in `step5_analyze_highlights/api_replies`. If you stop a run and start it again, you don't pay for them twice. Delete that folder to ask the model again.
 - Can use OpenAI's **flex** tier, which is half price but slower. Turn on `API_FLEX` in the configurator for overnight runs.
 
+Claude's address gives no cached price, and Claude bills its thinking as output. Anthropic calls this OpenAI-style address a way to try its models, not a long-term solution.
+
 **Your key:** **Save key** stores it in Windows Credential Manager. Other programs running under your Windows account could read it.
 
 **Your privacy:**
@@ -131,13 +134,13 @@ To keep it low, Pog Engine:
 - If your VOD has a single audio track, other people's voices can end up in the transcript, and that text is sent too.
 - Data policies differ between providers. OpenAI states that API data is not used for training by default. Free tiers and some hosts may train on your text. Read your provider's policy first.
 
-## Using Jev or Nace as the clip judge (optional)
+## Using Jev or Nace as the judge (optional)
 
 [TypeSafe Jev](https://docs.typesafe.ai/) and [Nace Drex](https://console.nace.ai/docs/drex/quickstart) are small hosted models that answer yes/no questions. They can check and rank your clips in seconds, but they can't find clips, so Ollama or a hosted API still does that part.
 
 1. Launch **ConfigurePogEngine.bat**
-2. In the **Clip judge** box, choose `jev` or `nace`
-3. Paste your key and click **Save key**. The model box appears, already set to the newest model. You can type another one. Click **Test** to try it
+2. In the **LLM backend** box, set **Judge** to `jev` or `nace`
+3. In the **API keys** box, paste your key and click **Save key**. The judge model unlocks, already set to the newest one. You can type another. Click **Test** to try it
 4. For Nace, set the plan to `free` or `paid`. This keeps requests inside your account's rate limit
 5. Click **Save to pipeline_config.py**
 

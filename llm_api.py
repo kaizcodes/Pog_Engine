@@ -23,6 +23,7 @@ USAGE = {"requests": 0, "prompt_tokens": 0, "cached_tokens": 0, "completion_toke
 
 _OPENAI_HOST = "api.openai.com"
 _OPENROUTER_HOST = "openrouter.ai"
+_ANTHROPIC_HOST = "api.anthropic.com"
 _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 _NETLOC = re.compile(r"(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(:[0-9]*)?")
 
@@ -214,6 +215,15 @@ class _Bearer(requests.auth.AuthBase):
         return request
 
 
+class _AnthropicKey(_Bearer):
+    """Claude's chat address takes a Bearer key, but its model list does not."""
+
+    def __call__(self, request):
+        request.headers["x-api-key"] = self._key
+        request.headers["anthropic-version"] = "2023-06-01"
+        return request
+
+
 def _proxies(url):
     # http is loopback only; a proxy would carry the key off this PC in clear text.
     return {"http": None, "all": None} if url.startswith("http://") else None
@@ -255,6 +265,11 @@ def _build_body(base_url, model, messages, max_tokens, effort="none", shared=Non
     elif host == _OPENROUTER_HOST:
         body.update(max_tokens=limit, reasoning={"effort": effort},
                     provider={"data_collection": "deny"})
+    elif host == _ANTHROPIC_HOST:
+        # Current Claude models think by default, whatever the effort says, and
+        # refuse a request that sets the temperature.
+        body["max_tokens"] = max_tokens + _REASONING_ALLOWANCE
+        return body
     else:
         body["max_tokens"] = limit
         if reasoning:
@@ -525,7 +540,8 @@ def readiness_problem(base_url, model, probe=True):
     # OpenRouter's model list is public, so only /key tests the key there.
     url = base + ("/key" if openrouter else "/models")
     try:
-        status = requests.get(url, auth=_Bearer(key), timeout=_PROBE_TIMEOUT,
+        auth = _AnthropicKey(key) if _hostname(base) == _ANTHROPIC_HOST else _Bearer(key)
+        status = requests.get(url, auth=auth, timeout=_PROBE_TIMEOUT,
                               allow_redirects=False, proxies=_proxies(url)).status_code
     except Exception:
         return None

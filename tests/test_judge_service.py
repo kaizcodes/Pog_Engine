@@ -205,34 +205,47 @@ class StageTest(ServiceCase):
 
 
 class PickerTest(unittest.TestCase):
-    def test_local_backends_show_the_ollama_rows(self):
-        for backend in ("ollama", "llamacpp"):
-            self.assertEqual(configure_models.picker_rows(backend, False, "llm", False),
-                             {"LLM_BACKEND", "MODEL", "JUDGE_MODEL", "SCAN", "JUDGE_SERVICE"})
+    def test_each_local_backend_shows_only_its_own_rows(self):
+        self.assertEqual(configure_models.picker_rows("ollama", "llm"),
+                         {"LLM_BACKEND", "MODEL", "JUDGE_SERVICE", "JUDGE_MODEL", "SCAN"})
+        self.assertEqual(configure_models.picker_rows("llamacpp", "llm"),
+                         {"LLM_BACKEND", "JUDGE_SERVICE", *configure_models.LLAMA_KEYS})
 
-    def test_model_boxes_appear_once_the_key_is_saved(self):
-        hidden = configure_models.picker_rows("api", False, "nace", False)
-        self.assertTrue({"API_BASE_URL", "API_KEY", "SERVICE_KEY"} <= hidden)
-        self.assertFalse({"API_MODEL", "NACE_MODEL", "NACE_PLAN", "MODEL"} & hidden)
-        self.assertTrue({"API_MODEL", "API_JUDGE_MODEL"} <= configure_models.picker_rows("api", True, "llm", False))
-        self.assertTrue({"NACE_MODEL", "NACE_PLAN"} <= configure_models.picker_rows("ollama", False, "nace", True))
-        self.assertIn("JEV_MODEL", configure_models.picker_rows("ollama", False, "jev", True))
+    def test_hosted_choices_bring_their_key_row(self):
+        self.assertEqual(configure_models.picker_rows("api", "llm"),
+                         {"LLM_BACKEND", "API_MODEL", "JUDGE_SERVICE", "API_JUDGE_MODEL", "API_BASE_URL", "API_KEY"})
+        self.assertEqual(configure_models.picker_rows("ollama", "nace"),
+                         {"LLM_BACKEND", "MODEL", "JUDGE_SERVICE", "NACE_MODEL", "SCAN", "SERVICE_KEY", "NACE_PLAN"})
 
-    def test_rows_of_other_backends_go_dark(self):
-        llama, hosted = set(configure_models.LLAMA_KEYS), set(configure_models.API_OPTION_KEYS)
-        self.assertEqual(configure_models.unused_rows("ollama", "llm"), llama | hosted)
-        self.assertEqual(configure_models.unused_rows("api", "llm"), llama)
-        self.assertEqual(configure_models.unused_rows("llamacpp", "llm"), hosted | {"MODEL", "JUDGE_MODEL", "SCAN"})
-
-    def test_a_judge_service_darkens_the_judge_models(self):
-        for backend, row in (("ollama", "JUDGE_MODEL"), ("api", "API_JUDGE_MODEL"), ("llamacpp", "LLAMA_JUDGE_MODEL_PATH")):
-            self.assertNotIn(row, configure_models.unused_rows(backend, "llm"))
-            self.assertIn(row, configure_models.unused_rows(backend, "nace"))
-
-    def test_every_row_the_window_darkens_is_a_setting(self):
-        keys = {param["key"] for param in configure_models.cfg.EDITABLE_PARAMS} | {"SCAN"}
+    def test_there_is_always_one_judge_model(self):
+        judge_rows = {"JUDGE_MODEL", "API_JUDGE_MODEL", "LLAMA_JUDGE_MODEL_PATH", "JEV_MODEL", "NACE_MODEL"}
         for backend in ("ollama", "llamacpp", "api"):
-            self.assertLessEqual(configure_models.unused_rows(backend, "jev"), keys)
+            for service in ("llm", "jev", "nace"):
+                self.assertEqual(len(configure_models.picker_rows(backend, service) & judge_rows), 1)
+
+    def dark(self, backend, service="llm", api_key=True, service_key=True, address="https://api.openai.com/v1"):
+        return configure_models.dark_rows(backend, service, api_key, service_key, address)
+
+    def test_nothing_is_dark_when_everything_is_set(self):
+        for backend in ("ollama", "llamacpp", "api"):
+            for service in ("llm", "jev", "nace"):
+                self.assertEqual(self.dark(backend, service), {})
+
+    def test_model_boxes_open_once_the_key_is_saved(self):
+        self.assertIn("LLM API key", self.dark("api", api_key=False)["API_MODEL"])
+        self.assertIn("Nace API key", self.dark("ollama", "nace", service_key=False)["NACE_MODEL"])
+        self.assertFalse({"API_MODEL", "NACE_MODEL"} & set(self.dark("api", "nace")))
+
+    def test_options_a_provider_lacks_go_dark(self):
+        self.assertEqual(set(self.dark("api", address="https://api.anthropic.com/v1")), {"API_REASONING_EFFORT", "API_FLEX"})
+        self.assertIn("API_FLEX", self.dark("api", address="https://openrouter.ai/api/v1"))
+
+    def test_every_row_is_a_setting_or_a_known_extra(self):
+        keys = {param["key"] for param in configure_models.cfg.EDITABLE_PARAMS} | {"SCAN", "API_KEY", "SERVICE_KEY"}
+        for backend in ("ollama", "llamacpp", "api"):
+            for service in ("llm", "jev", "nace"):
+                self.assertLessEqual(configure_models.picker_rows(backend, service), keys)
+                self.assertLessEqual(set(self.dark(backend, service, False, False)), keys)
 
 
 class BackendProblemTest(unittest.TestCase):
@@ -252,7 +265,7 @@ class BackendProblemTest(unittest.TestCase):
 
     def test_hosted_api(self):
         self.assertIsNone(self.problem(LLM_BACKEND="api"))
-        self.assertEqual(self.problem(LLM_BACKEND="api", api_key=False, API_MODEL=""), "Save an API key")
+        self.assertEqual(self.problem(LLM_BACKEND="api", api_key=False, API_MODEL=""), "Save the LLM API key")
         self.assertIn("API_MODEL", self.problem(LLM_BACKEND="api", API_MODEL=""))
         self.assertIn("https", self.problem(LLM_BACKEND="api", API_BASE_URL="http://example.test", api_key=False))
 

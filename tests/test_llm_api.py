@@ -175,6 +175,11 @@ class BodyTests(unittest.TestCase):
         self.assertEqual(self.body(url, "high"), {
             **self.common, "max_tokens": 8100, "reasoning": {"effort": "high"}, "provider": deny})
 
+    def test_claude_gets_no_temperature_and_room_to_think(self):
+        # Current Claude models refuse a temperature, and think whatever the effort says.
+        for effort in ("none", "high"):
+            self.assertEqual(self.body("https://api.anthropic.com/v1", effort), {**self.common, "max_tokens": 8100})
+
     def test_other_hosts_and_look_alikes(self):
         for url in [
             "http://localhost:1234/v1",
@@ -183,6 +188,7 @@ class BodyTests(unittest.TestCase):
             "https://notopenrouter.ai/api/v1",
             "https://openrouter.ai.evil.test/api/v1",
             "https://evil.test/openrouter.ai/api.openai.com",
+            "https://api.anthropic.com.evil.test/v1",
         ]:
             with self.subTest(url=url):
                 self.assertEqual(self.body(url), {**self.common, "max_tokens": 100, "temperature": 0})
@@ -604,6 +610,17 @@ class ReadinessTests(ServerCase):
                     self.assertIsNone(self.ready(base, model))
                 self.assertEqual(get.call_args.args, (wanted,))
                 self.assertIs(get.call_args.kwargs["allow_redirects"], False)
+
+
+    def test_claude_key_check_uses_the_header_its_model_list_wants(self):
+        for base, wanted in (("https://api.anthropic.com/v1", {"x-api-key": KEY, "anthropic-version": "2023-06-01"}),
+                             ("https://api.openai.com/v1", {"Authorization": f"Bearer {KEY}"})):
+            with mock.patch.object(llm_api.requests, "get") as get:
+                get.return_value.status_code = 200
+                self.assertIsNone(self.ready(base, "m"))
+            request = mock.Mock(headers={})
+            get.call_args.kwargs["auth"](request)
+            self.assertEqual(request.headers, wanted)
 
 
 class KeyTests(Base):
