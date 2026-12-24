@@ -2328,7 +2328,7 @@ MINI_DESCRIPTIONS = {
         "5b": "Model-free DSP pass over the mic track: loudness + speech-rate arousal peaks not near an LLM candidate become new candidates (catches wordless reactions).",
         "5c": "The local speech-emotion model scores audio around each candidate; emotion and hype-phrase boosts are applied to the scores.",
         "5d": "The judge LLM checks each candidate batch against the transcript; unsupported or hallucinated timestamps are dropped.",
-        "5e": "A tournament batch ranks the candidate pool down to TOP_N with a 5-factor priority order.",
+        "5e": "The judge ranks every candidate in small groups, several times over, with a 5-factor priority order. The best TOP_N are kept.",
         "5f": "Rank-calibrated scores become top<N>_highlights.csv, a Resolve EDL marker file, and run_info.json.",
     },
 }

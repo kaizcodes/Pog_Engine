@@ -229,6 +229,11 @@ VERIFY_MIN_COVERAGE_RATIO = _env_float("HIGHLIGHT_VERIFY_MIN_COVERAGE_RATIO", 0.
 # reaches the actual PASS/FAIL lines if /no_think isn't fully suppressed.
 VERIFY_NUM_PREDICT = _env_int("HIGHLIGHT_VERIFY_NUM_PREDICT", 1500)
 JUDGE_BATCH_SIZE = _env_int("HIGHLIGHT_JUDGE_BATCH_SIZE", 20)
+# How often every candidate is judged, each time in a new group of
+# JUDGE_BATCH_SIZE. Calls = rounds x pool / batch: 3 x 100 / 20 = 15. In a
+# simulated pool with a noisy judge, 1 / 2 / 3 / 5 rounds put 83 / 88 / 90 /
+# 92% of the true top 50 in the top 50.
+JUDGE_ROUNDS = _env_int("HIGHLIGHT_JUDGE_ROUNDS", 3)
 
 # --- Anti-hallucination ------------------------------------------------------
 # Max seconds between a candidate's claimed timestamp and the nearest one
@@ -504,6 +509,9 @@ EDITABLE_PARAMS = [
     {"key": "JUDGE_BATCH_SIZE", "env": "HIGHLIGHT_JUDGE_BATCH_SIZE", "kind": "int",   "stage": "Selection",
      "label": "Judge batch size (JUDGE_BATCH_SIZE)",
      "help": "Candidates per judge LLM call. The judge ranks them comparatively within the batch."},
+    {"key": "JUDGE_ROUNDS", "env": "HIGHLIGHT_JUDGE_ROUNDS", "kind": "int",   "stage": "Selection",
+     "label": "Judge rounds (JUDGE_ROUNDS)",
+     "help": "How many times every candidate is judged, in a new group each time. More rounds rank more reliably and take longer; 1 is fastest."},
     {"key": "TIMESTAMP_TOLERANCE_SECONDS","env":"HIGHLIGHT_TIMESTAMP_TOLERANCE_SECONDS","kind":"int","stage":"Selection",
      "label": "Anti-hallucination timestamp tolerance (seconds)",
      "help": "Max seconds between a candidate's claimed timestamp and the nearest real transcript timestamp; beyond this it's dropped as hallucinated."},
