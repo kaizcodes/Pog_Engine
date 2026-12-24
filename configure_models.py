@@ -76,6 +76,7 @@ def has_api_key(base_url: str, env: str | None = None) -> bool:
 
 
 JUDGE_NAMES = {"jev": "Jev", "nace": "Nace"}
+PICKER_GROUPS = {"LLM_BACKEND": "Find clips", "JUDGE_SERVICE": "Rank clips"}  # first row -> heading
 
 
 def picker_rows(backend: str, service: str) -> set[str]:
@@ -410,7 +411,7 @@ def run_gui() -> int:
 
     def add_picker_frame(row_id: str, stage: str) -> ttk.Frame:
         frame = ttk.Frame(boxes[stage])
-        frame.grid(row=len(picker_frames), column=0, sticky="ew", pady=1)
+        frame.grid(row=boxes[stage].grid_size()[1], column=0, sticky="ew", pady=1)
         frame.columnconfigure(1, weight=1)
         picker_frames[row_id] = frame
         return frame
@@ -603,6 +604,10 @@ def run_gui() -> int:
 
     for param in [param for param in cfg.EDITABLE_PARAMS if param["stage"] in boxes]:
         key, kind, stage = param["key"], param["kind"], param["stage"]
+        if key in PICKER_GROUPS:
+            ttk.Label(boxes[stage], text=PICKER_GROUPS[key], font=("Segoe UI", 9, "bold")).grid(
+                row=boxes[stage].grid_size()[1], column=0, sticky="w", pady=(0 if key == "LLM_BACKEND" else 8, 2)
+            )
         row_frame = add_picker_frame(key, stage)
         name_label = ttk.Label(row_frame, text=param["label"], width=LABEL_WIDTH, anchor="w")
         name_label.grid(row=0, column=0, sticky="w", padx=(0, 8))
@@ -633,18 +638,19 @@ def run_gui() -> int:
             status_labels[key].grid(row=0, column=1, sticky="ew", padx=(130, 0))
             widget.lift()
         row_widgets[key] = [name_label, widget, add_help(row_frame, param)]
-        if key == "API_BASE_URL":
-            add_key_row("API_KEY", "LLM_BACKEND", lambda: "LLM",
-                        lambda: (form_text("API_BASE_URL"), None), check_hosted_llm)
-            add_key_row("SERVICE_KEY", "JUDGE_SERVICE", lambda: JUDGE_NAMES.get(form_text("JUDGE_SERVICE"), "Judge"),
-                        current_service_api, check_judge)
-        elif key == "NACE_MODEL":
+        if key == "LLM_BACKEND":
             scan_row = add_picker_frame("SCAN", stage)
             scan_button = ttk.Button(scan_row, text="Scan models", command=refresh_models)
             scan_button.pack(side="left")
             scan_label = ttk.Label(scan_row, textvariable=models_status_var, width=80, anchor="w")
             scan_label.pack(side="left", padx=10)
             row_widgets["SCAN"] = [scan_button, scan_label]
+        elif key == "API_BASE_URL":
+            add_key_row("API_KEY", "LLM_BACKEND", lambda: "LLM",
+                        lambda: (form_text("API_BASE_URL"), None), check_hosted_llm)
+        elif key == "JUDGE_SERVICE":
+            add_key_row("SERVICE_KEY", "JUDGE_SERVICE", lambda: JUDGE_NAMES.get(form_text("JUDGE_SERVICE"), "Judge"),
+                        current_service_api, check_judge)
 
     def set_state_value(key: str, value) -> None:
         editor = phrase_editors.get(key)

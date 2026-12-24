@@ -211,6 +211,14 @@ class PickerTest(unittest.TestCase):
         self.assertEqual(configure_models.picker_rows("llamacpp", "llm"),
                          {"LLM_BACKEND", "JUDGE_SERVICE", *configure_models.LLAMA_KEYS})
 
+    def test_rows_go_find_then_rank_with_the_connection_before_the_model(self):
+        order = [param["key"] for param in configure_models.cfg.EDITABLE_PARAMS if param["stage"] == "LLM backend"]
+        for first, second in (("LLM_BACKEND", "API_BASE_URL"), ("API_BASE_URL", "API_MODEL"),
+                              ("LLAMA_SERVER_URL", "LLAMA_DISCOVERY_MODEL_PATH"),
+                              ("LLAMA_DISCOVERY_MODEL_PATH", "JUDGE_SERVICE"), ("API_MODEL", "JUDGE_SERVICE"),
+                              ("JUDGE_SERVICE", "NACE_PLAN"), ("NACE_PLAN", "NACE_MODEL")):
+            self.assertLess(order.index(first), order.index(second), (first, second))
+
     def test_hosted_choices_bring_their_key_row(self):
         self.assertEqual(configure_models.picker_rows("api", "llm"),
                          {"LLM_BACKEND", "API_MODEL", "JUDGE_SERVICE", "API_JUDGE_MODEL", "API_BASE_URL", "API_KEY"})
