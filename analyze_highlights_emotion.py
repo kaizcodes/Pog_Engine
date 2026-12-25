@@ -38,6 +38,7 @@ import bisect
 import difflib
 import io
 import argparse
+import importlib
 from datetime import datetime
 from pathlib import Path
 from pipeline_config import (
@@ -64,7 +65,51 @@ from pipeline_config import (
     RUN_INFO_FILENAME, RUN_HISTORY_FILENAME,
     ollama_base_url, ollama_is_reachable, ollama_not_ready_message,
     llm_is_reachable, llm_not_ready_message,
+    API_BASE_URL, API_REASONING_EFFORT, API_MAX_REQUESTS, API_FLEX, active_models,
+    active_judge_service, NACE_PLAN,
+    JUDGE_BACKEND, JUDGE_API_BASE_URL, JUDGE_API_MODEL,
 )
+MODEL, JUDGE_MODEL = active_models()
+# Set when Jev or Nace checks and ranks the clips instead of JUDGE_MODEL.
+JUDGE_SERVICE, JUDGE_SERVICE_MODEL = active_judge_service()
+
+
+def _judge_uses_api():
+    """True when verify/judge call the separate JUDGE_API_* provider."""
+    return JUDGE_BACKEND == "api" and not JUDGE_SERVICE
+
+
+def _judge_uses_decisions():
+    """True when the judge API address is an OpenRouter Decisions endpoint."""
+    return _judge_uses_api() and (JUDGE_API_BASE_URL or "").strip().rstrip("/").endswith("/decisions")
+
+
+def _judge_api_key_env(llm_api):
+    return getattr(llm_api, "JUDGE_KEY_ENV", "POG_JUDGE_API_KEY")
+
+
+def _hosted_api_active():
+    """True when any stage in this run can send requests to llm_api."""
+    return LLM_BACKEND == "api" or _judge_uses_api()
+# Clips whose transcript backs the title less than this are dropped. On 150 clips
+# from a real VOD it dropped 23 of the 25 that an LLM judge rejected.
+SERVICE_MIN_SUPPORT = 0.3
+# OpenRouter Decisions API settings for the judge role. Perplexity Decider
+# serves noul (calibrated probability) and score (expected level index over
+# criteria), but not chat completions.
+DECISIONS_VERIFY_PASS_PROBABILITY = 0.5
+DECISIONS_SCORE_LEVELS = [
+    "1: Unusable or unsupported; exclude",
+    "2: Very weak; confusing or no clear hook",
+    "3: Weak; vague reaction or needs too much context",
+    "4: Below average; mild interest",
+    "5: Average; okay but forgettable",
+    "6: Good; decent standalone moment",
+    "7: Strong; clear hook and emotional turn",
+    "8: Very strong; memorable and quotable",
+    "9: Exceptional; near-viral standalone clip",
+    "10: Perfect; unmistakable viral moment",
+]
 
 # Folder this script lives in (vs stream_folder, the VOD folder passed on
 # the command line) - constant since .bat launchers always invoke this
@@ -86,6 +131,20 @@ EMOTION_LOCAL_MODEL_FILE = r"G:\pog_dev\models\speech-emotion-recognition-with-o
 # pipeline_stats.json at the end - see record_stage_stats().
 CALL_STATS = {"ollama_calls": 0, "ollama_seconds": 0.0, "ollama_retries": 0}
 AUDIO_SCAN_STATS = {"candidates_found": 0, "candidates_kept": 0}
+# llm_api.USAGE is never reset here (llm_api enforces API_MAX_REQUESTS against
+# it), so this remembers how much of it record_stage_stats() already folded.
+API_USAGE_KEYS = ("requests", "prompt_tokens", "cached_tokens", "completion_tokens", "cost", "reused_replies")
+_API_USAGE_RECORDED = dict.fromkeys(API_USAGE_KEYS, 0)
+# Useless hosted replies in a row; see ollama_generate(). "Nothing found" is a
+# valid answer for a quiet part, so once a model has answered, only blocked
+# replies count.
+API_EMPTY_REPLY_LIMIT = 3
+_API_EMPTY_REPLIES = 0
+_API_HAS_ANSWERED = False
+# Finished hosted replies of this VOD, so a stopped or repeated run does not pay
+# for them again. main() sets both; a forced --stage run always asks again.
+_API_REPLIES_DIR = None
+_API_REUSE_REPLIES = True
 
 # --- Managed llama-server (llamacpp two-model hot-swap) --------------------
 _LLAMA_PROC: subprocess.Popen | None = None
@@ -396,6 +455,25 @@ def invalidate_downstream(stream_folder, from_stage):
     if removed:
         print(f"Invalidated {len(removed)} stale downstream file(s): {', '.join(removed)}")
 
+def _llm_api():
+    """llm_api.py, imported only for the api backend: an install updated by an
+    older updater may lack the file, and the local backends must still run."""
+    return _optional_module("llm_api")
+
+
+def _judge_service():
+    return _optional_module("judge_service")
+
+
+def _optional_module(name):
+    try:
+        return importlib.import_module(name)
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("llm_api", "judge_service"):
+            raise
+        print(f"     [ERROR] {exc.name}.py is missing from the Pog Engine folder; run Update_PogEngine.bat --force or reinstall.")
+        raise SystemExit(1)
+
 # --- Pipeline-wide stats (Ollama calls, per-stage timing) ----------------
 # Persisted across stages/processes so export can report a full
 # run summary even though no single process saw the whole pipeline.
@@ -427,6 +505,15 @@ def record_stage_stats(stream_folder, stage_name, stage_seconds):
     stats["ollama_calls"] += CALL_STATS["ollama_calls"]
     stats["ollama_seconds"] += CALL_STATS["ollama_seconds"]
     stats["ollama_retries"] += CALL_STATS["ollama_retries"]
+    stats["llm_backend"] = LLM_BACKEND
+    usage = dict.fromkeys(API_USAGE_KEYS, 0)
+    if _hosted_api_active():
+        totals = _llm_api().USAGE
+        for key in API_USAGE_KEYS:
+            usage[key] = totals[key] - _API_USAGE_RECORDED[key]
+            _API_USAGE_RECORDED[key] = totals[key]
+    for key in API_USAGE_KEYS:
+        stats[f"api_{key}"] = stats.get(f"api_{key}", 0) + usage[key]
     if AUDIO_SCAN_STATS.get("candidates_found"):
         stats["audio_scan_candidates_found"] += AUDIO_SCAN_STATS["candidates_found"]
         stats["audio_scan_candidates_kept"] += AUDIO_SCAN_STATS["candidates_kept"]
@@ -443,6 +530,14 @@ def record_stage_stats(stream_folder, stage_name, stage_seconds):
     stats["last_completed_stage"] = stage_name
     stats["last_completed_at"] = datetime.now().isoformat(timespec="seconds")
     save_pipeline_stats(stream_folder, stats)
+    if _hosted_api_active():
+        cost = f"${usage['cost']:.4f}" if usage["cost"] else "not reported"
+        print(
+            f"[{stage_name}] Hosted API usage: {usage['requests']} request(s), "
+            f"{usage['prompt_tokens']} prompt ({usage['cached_tokens']} at the cached price) + "
+            f"{usage['completion_tokens']} completion tokens, cost {cost}, "
+            f"{usage['reused_replies']} saved reply/replies reused"
+        )
     print(f"[{stage_name}] Stage finished in {stage_seconds:.1f}s")
 
 class _Tee:
@@ -524,7 +619,32 @@ def require_ollama_ready(url):
 
     Works for both backends: Ollama (/api/version) and llama.cpp
     llama-server (/health). The name is kept for call-site compatibility.
+    The hosted API is checked by llm_api.readiness_problem().
     """
+    if LLM_BACKEND == "api":
+        llm_api = _llm_api()
+        judge_api = _judge_uses_api()
+        problem = llm_api.readiness_problem(API_BASE_URL, MODEL)
+        if not problem and JUDGE_MODEL != MODEL and not judge_api:
+            problem = llm_api.readiness_problem(API_BASE_URL, JUDGE_MODEL, probe=False)
+        if problem:
+            print(f"     [ERROR] {problem}")
+            return False
+        if judge_api:
+            try:
+                judge_host = llm_api.host_of(JUDGE_API_BASE_URL)
+            except Exception:
+                judge_host = JUDGE_API_BASE_URL
+            print(
+                f"Transcript text will be sent to {llm_api.host_of(API_BASE_URL)} "
+                f"(discovery model: {MODEL}) and {judge_host} (judge model: {JUDGE_MODEL})."
+            )
+        else:
+            print(
+                f"Transcript text will be sent to {llm_api.host_of(API_BASE_URL)} "
+                f"(discovery model: {MODEL}, judge model: {JUDGE_MODEL})."
+            )
+        return True
     if LLM_BACKEND == "llamacpp":
         base_url = LLAMA_SERVER_URL.rstrip("/")
         if llm_is_reachable(base_url):
@@ -542,7 +662,10 @@ def ollama_model_loaded(model_name, url):
 
     For llamacpp the single GGUF is resident whenever the server itself is
     reachable, so this returns True when /health answers (no /api/ps).
+    A hosted API model never needs loading.
     """
+    if LLM_BACKEND == "api":
+        return True
     if LLM_BACKEND == "llamacpp":
         try:
             return llm_is_reachable(LLAMA_SERVER_URL.rstrip("/"))
@@ -561,6 +684,25 @@ def ollama_model_loaded(model_name, url):
         pass
     return False
 
+def _require_judge_api_ready():
+    """Preflight the separate judge API provider when verify/judge use it."""
+    if not _judge_uses_api():
+        return True
+    llm_api = _llm_api()
+    base = (JUDGE_API_BASE_URL or "").strip()
+    if not base:
+        print("     [ERROR] JUDGE_API_BASE_URL is empty; set it to the judge provider address.")
+        return False
+    problem = llm_api.readiness_problem(
+        base, JUDGE_API_MODEL, key_env=_judge_api_key_env(llm_api),
+        url_name="JUDGE_API_BASE_URL", model_name="JUDGE_API_MODEL")
+    if problem:
+        print(f"     [ERROR] {problem}")
+        return False
+    print(f"Judge text will be sent to {llm_api.host_of(base)} (judge model: {JUDGE_MODEL}).")
+    return True
+
+
 def ensure_ollama_model_ready(model_name, url, stage_label):
     """Announce (and force) a stage's LLM model load before its real calls.
     Loading multi-GB weights can silently stall the first API call for a
@@ -576,6 +718,9 @@ def ensure_ollama_model_ready(model_name, url, stage_label):
     For llamacpp there is no per-model load - the single GGUF is resident
     when the server is up - so this just checks /health and reports ready.
     """
+    if LLM_BACKEND == "api":
+        print(f"[{stage_label}] Using hosted model {model_name} (nothing to load).")
+        return
     if LLM_BACKEND == "llamacpp":
         if not llm_is_reachable(LLAMA_SERVER_URL.rstrip("/")):
             return  # require_ollama_ready()/ollama_generate() already report this path.
@@ -696,15 +841,67 @@ class _LlamaShimResponse:
     def json(self):
         return self._payload
 
-def ollama_generate(payload, timeout, url=None):
-    """POST to the active LLM backend (Ollama or llama.cpp) with retries.
+def ollama_generate(payload, timeout, url=None, role=None):
+    """POST to the active LLM backend (Ollama, llama.cpp or a hosted API) with retries.
 
     Every call site stays Ollama-shaped; when LLM_BACKEND is "llamacpp" this
     translates the payload to llama-server's OpenAI-compatible
     /v1/chat/completions and normalizes the response back to Ollama's shape
-    so the existing parsers need no changes.
+    so the existing parsers need no changes. When it is "api", llm_api.chat()
+    does the request and its retries; a fatal error, or
+    API_EMPTY_REPLY_LIMIT blocked/empty replies in a row, raises SystemExit so
+    that call sites catching Exception cannot checkpoint a failed paid stage.
+
+    role="judge" lets verify/judge use the separate JUDGE_API_* provider when
+    JUDGE_BACKEND="api", while discovery and audio-scan titling stay on
+    LLM_BACKEND.
     """
-    if LLM_BACKEND == "llamacpp":
+    judge_api = role == "judge" and _judge_uses_api()
+    backend = "api" if (LLM_BACKEND == "api" or judge_api) else LLM_BACKEND
+    if backend == "api":
+        global _API_EMPTY_REPLIES, _API_HAS_ANSWERED
+        llm_api = _llm_api()
+        start = time.time()
+        base_url = JUDGE_API_BASE_URL if judge_api else API_BASE_URL
+        model_name = (JUDGE_API_MODEL.strip() or payload["model"]) if judge_api else payload["model"]
+        messages, shared = payload["messages"], None
+        if messages[-1]["content"].startswith("<transcript>"):
+            # Discovery asks several questions about the same part. Transcript
+            # first, question last lets the provider reuse it at a lower price.
+            shared = messages[-1]["content"]
+            messages = [{"role": "user", "content": messages[0]["content"]}]
+        chat_kwargs = {
+            "effort": API_REASONING_EFFORT, "max_requests": API_MAX_REQUESTS,
+            "shared": shared, "flex": API_FLEX, "timeout": 900 if API_FLEX else 600,
+            "replies_dir": _API_REPLIES_DIR, "reuse": _API_REUSE_REPLIES,
+        }
+        if judge_api:
+            chat_kwargs["key_env"] = _judge_api_key_env(llm_api)
+        try:
+            reply = llm_api.chat(
+                base_url, model_name, messages,
+                (payload.get("options") or {}).get("num_predict"),
+                **chat_kwargs,
+            )
+        except llm_api.ApiError as exc:
+            print(f"     [ERROR] Hosted API call failed: {' '.join(str(exc).split())}")
+            raise SystemExit(1)
+        content = _strip_think_blocks(reply.text)
+        CALL_STATS["ollama_calls"] += 1
+        CALL_STATS["ollama_seconds"] += time.time() - start
+        if reply.blocked or not content.strip():
+            print(f"     [!] Hosted API returned {'a blocked' if reply.blocked else 'an empty'} reply")
+            if reply.blocked or not _API_HAS_ANSWERED:
+                _API_EMPTY_REPLIES += 1
+            if _API_EMPTY_REPLIES >= API_EMPTY_REPLY_LIMIT:
+                print(f"     [ERROR] {_API_EMPTY_REPLIES} blocked or empty replies in a row; stopping this stage.")
+                raise SystemExit(1)
+            content = ""
+        else:
+            _API_EMPTY_REPLIES = 0
+            _API_HAS_ANSWERED = True
+        return _LlamaShimResponse({"message": {"content": content}})
+    if backend == "llamacpp":
         is_chat = "messages" in payload
         opts = payload.get("options") or {}
         # Generate-style payloads (flat "prompt", no "messages") get wrapped
@@ -881,7 +1078,10 @@ def unload_ollama_model(model_name, label="emotion"):
 
     For the managed llama.cpp server this actually stops the process to free
     VRAM (matching Ollama's keep_alive:0 unload before the emotion stage).
+    A hosted API holds no local VRAM.
     """
+    if LLM_BACKEND == "api":
+        return
     if LLM_BACKEND == "llamacpp":
         _stop_llama_server(label)
         return
@@ -905,12 +1105,15 @@ def unload_ollama_model(model_name, label="emotion"):
 
 def unload_all_ollama_models(label="pipeline"):
     """Unload pipeline models once all steps are finished."""
+    if LLM_BACKEND == "api":
+        return
     if LLM_BACKEND == "llamacpp":
         _stop_llama_server(label)
         return
     print(f"[{label}] All steps finished - unloading Ollama models to free VRAM")
     unload_ollama_model(MODEL, label)
-    unload_ollama_model(JUDGE_MODEL, label)
+    if not _judge_uses_api():
+        unload_ollama_model(JUDGE_MODEL, label)
 
 def emotion_boost(label, confidence):
     label = (label or "").strip().lower()
@@ -979,7 +1182,8 @@ def classify_candidate_emotions(stream_folder, highlights):
     print("Model:", EMOTION_MODEL_ID)
     print("Audio:", mic_wav)
     unload_ollama_model(MODEL)
-    unload_ollama_model(JUDGE_MODEL)
+    if not _judge_uses_api():
+        unload_ollama_model(JUDGE_MODEL)
     print("Output:", csv_path)
 
     try:
@@ -2000,6 +2204,105 @@ def run_discovery(stream_folder, parts, prompts):
 
 # --- Content verification ------------------------------------------------
 
+def _decisions_call(state, questions, timeout=600):
+    """Send one judge Decisions API call and return its answers map.
+
+    An ApiError is fatal for the stage (SystemExit, no checkpoint), matching
+    the fail-closed behavior of a failed paid chat call.
+    """
+    llm_api = _llm_api()
+    start = time.time()
+    try:
+        answers = llm_api.decide(
+            JUDGE_API_BASE_URL,
+            JUDGE_API_MODEL.strip() or JUDGE_MODEL,
+            state,
+            questions,
+            timeout=timeout,
+            max_requests=API_MAX_REQUESTS,
+            replies_dir=_API_REPLIES_DIR,
+            reuse=_API_REUSE_REPLIES,
+            key_env=_judge_api_key_env(llm_api),
+        )
+    except llm_api.ApiError as exc:
+        print(f"     [ERROR] Hosted Decisions API call failed: {' '.join(str(exc).split())}")
+        raise SystemExit(1)
+    CALL_STATS["ollama_calls"] += 1
+    CALL_STATS["ollama_seconds"] += time.time() - start
+    return answers if isinstance(answers, dict) else {}
+
+
+def _decisions_verify_result(answers, count):
+    """Turn noul answers into the PASS/FAIL lines verify_candidates parses."""
+    lines = []
+    for i in range(1, count + 1):
+        answer = answers.get(f"item_{i}")
+        probability = answer.get("noul") if isinstance(answer, dict) else None
+        if type(probability) in (int, float):
+            verdict = "PASS" if probability >= DECISIONS_VERIFY_PASS_PROBABILITY else "FAIL"
+            lines.append(f"{i} {verdict}")
+    return "\n".join(lines)
+
+
+def _run_judge_batch_decisions(pool, keep_n, system_prompt, candidate_data):
+    """Rank a judge batch with Decisions `score` questions (1-10) instead of CSV."""
+    guidelines = system_prompt.split("Return ONLY", 1)[0].rstrip()
+    state = f"{guidelines}\n\n{candidate_data}" if guidelines else candidate_data
+    questions = {
+        f"item_{i}": {
+            "type": "score",
+            "instructions": (
+                f"Score ItemNumber={i} (Title: {h.get('Title', '')}, Timestamp: {h.get('Timestamp', '')}) "
+                "from the state as a standalone TikTok/Reels/Shorts moment using only that "
+                "item's Title, Reason, and TranscriptSnippet. Penalize unsupported, vague, "
+                "context-dependent, or purely musical/vague-reaction clips. Use the full 1-10 scale."
+            ),
+            "criteria": DECISIONS_SCORE_LEVELS,
+        }
+        for i, h in enumerate(pool, start=1)
+    }
+    answers = _decisions_call(state, questions, timeout=900)
+    scored = []
+    for i, highlight in enumerate(pool, start=1):
+        answer = answers.get(f"item_{i}")
+        raw = answer.get("score") if isinstance(answer, dict) else None
+        if type(raw) not in (int, float) and isinstance(answer, dict):
+            probabilities = answer.get("probabilities")
+            if isinstance(probabilities, dict) and probabilities:
+                total = weighted = 0.0
+                for level, probability in probabilities.items():
+                    if str(level).isdigit() and type(probability) in (int, float):
+                        total += probability
+                        weighted += int(level) * probability
+                if total > 0:
+                    raw = weighted / total
+        if type(raw) in (int, float):
+            # `score` is the expected 0-based criteria index; DECISIONS_SCORE_LEVELS
+            # are labelled 1-10, so shift by one and round.
+            judge_score = min(10, max(1, int(raw + 0.5) + 1))
+            scored.append((judge_score, i, highlight))
+
+    scored.sort(key=lambda item: (item[0], item[2].get("Score", 0), -item[1]), reverse=True)
+    ranked = []
+    seen_timestamps = set()
+    for judge_score, _i, highlight in scored:
+        timestamp = highlight["Timestamp"]
+        if timestamp in seen_timestamps:
+            continue
+        seen_timestamps.add(timestamp)
+        ranked_highlight = dict(highlight)
+        ranked_highlight["JudgeScore"] = judge_score
+        ranked_highlight["Score"] = judge_score
+        ranked.append(ranked_highlight)
+        if len(ranked) == keep_n:
+            break
+
+    if not ranked:
+        print(f"     [!] Judge returned no usable scores for {len(pool)} candidate(s) - falling back to score order")
+        print(f"     [!] Raw response: {json.dumps(answers)[:400]!r}")
+    return ranked
+
+
 def verify_candidates(highlights, transcript_blocks_by_part, verify_prompt_header, stream_folder, batch_size=None):
     """A timestamp can be "real" (it exists in the transcript) while the
     title/reason describing it is still made up. This pulls the actual
@@ -2045,21 +2348,35 @@ def verify_candidates(highlights, transcript_blocks_by_part, verify_prompt_heade
                 f"Snippet: {snippet}\n"
             )
 
-        payload = {
-            "model": JUDGE_MODEL,
-            "messages": [{"role": "user", "content": verify_prompt}],
-            "think": False,
-            "stream": False,
-            "options": {
-                "temperature": 0,
-                "num_ctx": JUDGE_NUM_CTX,
-                "num_predict": VERIFY_NUM_PREDICT
-            }
-        }
-
         try:
-            response = ollama_generate(payload, timeout=1800, url=OLLAMA_CHAT_URL)
-            result = response.json().get("message", {}).get("content", "")
+            if _judge_uses_decisions():
+                questions = {
+                    f"item_{i}": {
+                        "type": "noul",
+                        "instructions": (
+                            f"For item {i} (Title: {h.get('Title', '')}, Timestamp: {h.get('Timestamp', '')}) "
+                            "in the candidate list, the provided transcript snippet plausibly supports "
+                            "its claimed Title and Reason rather than being unrelated or contradicting them."
+                        ),
+                    }
+                    for i, h in enumerate(batch, start=1)
+                }
+                answers = _decisions_call(verify_prompt, questions, timeout=1800)
+                result = _decisions_verify_result(answers, len(batch))
+            else:
+                payload = {
+                    "model": JUDGE_MODEL,
+                    "messages": [{"role": "user", "content": verify_prompt}],
+                    "think": False,
+                    "stream": False,
+                    "options": {
+                        "temperature": 0,
+                        "num_ctx": JUDGE_NUM_CTX,
+                        "num_predict": VERIFY_NUM_PREDICT
+                    }
+                }
+                response = ollama_generate(payload, timeout=1800, url=OLLAMA_CHAT_URL, role="judge")
+                result = response.json().get("message", {}).get("content", "")
 
             verdicts = {}
             for line in result.splitlines():
@@ -2107,6 +2424,56 @@ def verify_candidates(highlights, transcript_blocks_by_part, verify_prompt_heade
 
     return verified_highlights, total_items, total_verdicts_parsed
 
+# --- Judging with Jev or Nace ---------------------------------------------
+
+def rate_with_service(highlights, transcript_blocks_by_part):
+    """Give every highlight ServiceSupport and ServiceRating.
+
+    Verification and judging need different answers about the same clips, so all
+    questions go out together and the judge stage finds its answers already here.
+    """
+    todo = [h for h in highlights if h.get("ServiceModel") != JUDGE_SERVICE_MODEL]
+    if not todo:
+        return
+    judge_service = _judge_service()
+    clips = [
+        {
+            "title": h["Title"],
+            "reason": h["Reason"],
+            "transcript": candidate_transcript_snippet(h, transcript_blocks_by_part)
+            or "(no transcript text found near this timestamp)",
+        }
+        for h in todo
+    ]
+    try:
+        verdicts, summary = judge_service.judge_clips(JUDGE_SERVICE, JUDGE_SERVICE_MODEL, clips, NACE_PLAN)
+    except judge_service.ApiError as exc:
+        # No checkpoint is saved, so the next run repeats only this stage.
+        print(f"     [ERROR] {exc}")
+        raise SystemExit(1)
+    print(f"     {summary}")
+    for h, verdict in zip(todo, verdicts):
+        h["ServiceModel"] = JUDGE_SERVICE_MODEL
+        h["ServiceSupport"] = round(verdict.support, 3)
+        h["ServiceRating"] = round(verdict.rating, 3)
+
+def drop_unsupported(highlights):
+    kept = [h for h in highlights if h["ServiceSupport"] >= SERVICE_MIN_SUPPORT]
+    print(f"     {len(highlights) - len(kept)} of {len(highlights)} candidates rejected as unsupported by transcript")
+    return kept
+
+def rank_by_service(highlights, top_n):
+    """Best rating first; equal ratings keep the better pre-judge score.
+    Of several clips at one timestamp only the best stays."""
+    best = {}
+    for h in sorted(highlights, key=lambda h: (h["ServiceRating"], h["Score"]), reverse=True):
+        best.setdefault(h["Timestamp"].strip(), h)
+    final = []
+    for h in list(best.values())[:top_n]:
+        score = min(10, max(1, round(1 + 9 * h["ServiceRating"])))
+        final.append({**h, "JudgeScore": score, "Score": score})
+    return final
+
 # --- Judging --------------------------------------------------------------
 
 def run_judge_batch(pool, keep_n, judge_instructions, transcript_blocks_by_part=None):
@@ -2143,6 +2510,8 @@ def run_judge_batch(pool, keep_n, judge_instructions, transcript_blocks_by_part=
         )
 
     candidate_data = "<candidates>\n" + "".join(candidate_lines) + "</candidates>"
+    if _judge_uses_decisions():
+        return _run_judge_batch_decisions(pool, keep_n, system_prompt, candidate_data)
     payload = {
         "model": JUDGE_MODEL,
         "messages": [
@@ -2158,13 +2527,15 @@ def run_judge_batch(pool, keep_n, judge_instructions, transcript_blocks_by_part=
         }
     }
 
-    response = ollama_generate(payload, timeout=900, url=OLLAMA_CHAT_URL)
+    response = ollama_generate(payload, timeout=900, url=OLLAMA_CHAT_URL, role="judge")
     result = response.json().get("message", {}).get("content", "")
 
     ranked = []
     seen_timestamps = set()
 
     for line in result.splitlines():
+        if len(ranked) == keep_n:
+            break  # models often rank every row, and the pool must shrink
         line = line.strip()
 
         if not line:
@@ -2257,7 +2628,7 @@ def run_judge_tournament(
 ):
     """Rank candidates in one or more comparative halving rounds."""
     if judge_batch_size is None:
-        judge_batch_size = JUDGE_BATCH_SIZE
+        judge_batch_size = max(2, JUDGE_BATCH_SIZE)  # a batch of one never shrinks
 
     highlights_by_score = sorted(judge_pool, key=lambda x: x["Score"], reverse=True)
     ranked = []
@@ -2423,13 +2794,14 @@ def write_highlights_edl(stream_folder, final_highlights, top_n):
 
 def write_run_info(stream_folder, final_highlights):
     """Snapshots the models/settings used and the accumulated pipeline
-    stats (Ollama calls, per-stage timing) into run_info.json."""
+    stats (LLM calls, hosted API usage, per-stage timing) into run_info.json."""
     stats = load_pipeline_stats(stream_folder)
     run_info = {
         "run_timestamp": datetime.now().isoformat(timespec="seconds"),
         "stream_folder": stream_folder,
+        "llm_backend": LLM_BACKEND,
         "model": MODEL,
-        "judge_model": JUDGE_MODEL,
+        "judge_model": JUDGE_SERVICE_MODEL or JUDGE_MODEL,
         "discovery_num_ctx": DISCOVERY_NUM_CTX,
         "judge_num_ctx": JUDGE_NUM_CTX,
         "top_n": TOP_N,
@@ -2450,6 +2822,7 @@ def write_run_info(stream_folder, final_highlights):
         "ollama_calls": stats.get("ollama_calls", 0),
         "ollama_retries": stats.get("ollama_retries", 0),
         "ollama_seconds": round(stats.get("ollama_seconds", 0.0), 1),
+        **{f"api_{key}": stats.get(f"api_{key}", 0) for key in API_USAGE_KEYS},
         "stage_seconds": stats.get("stage_seconds", {}),
         "total_pipeline_seconds": round(sum(stats.get("stage_seconds", {}).values()), 1),
     }
@@ -2829,7 +3202,7 @@ def run_stage_discovery(stream_folder):
             if not _ensure_llama_server_for_role("discovery", stage):
                 sys.exit(1)
         else:
-            if MODEL.strip() != JUDGE_MODEL.strip():
+            if MODEL.strip() != JUDGE_MODEL.strip() and not _judge_uses_api():
                 unload_ollama_model(JUDGE_MODEL, stage)
             ensure_ollama_model_ready(MODEL, OLLAMA_CHAT_URL, stage)
 
@@ -2842,12 +3215,15 @@ def run_stage_discovery(stream_folder):
         highlights, part_errors = run_discovery(stream_folder, parts, PROMPTS)
 
         if not highlights and part_errors > 0:
+            if LLM_BACKEND == "api":
+                llm_name, causes = "the hosted API", "hosted API unreachable, unexpected reply, etc."
+            else:
+                llm_name, causes = "Ollama", "Ollama not running, model failed to load, connection refused, etc."
             print(
                 f"Discovery produced 0 candidates and {part_errors}/{len(parts)} transcript "
-                f"part(s) raised an error while calling Ollama (see the ERROR lines above, "
-                f"or log_discovery.txt) - this looks like a failed run (Ollama not running, "
-                f"model failed to load, connection refused, etc.), not a stream that "
-                f"genuinely has nothing worth clipping."
+                f"part(s) raised an error while calling {llm_name} (see the ERROR lines above, "
+                f"or log_discovery.txt) - this looks like a failed run ({causes}), "
+                f"not a stream that genuinely has nothing worth clipping."
             )
             print(
                 "Not saving a checkpoint for this, so the next run retries discovery from "
@@ -2941,7 +3317,11 @@ def run_stage_verify(stream_folder):
     with stage_log(stream_folder, stage):
         stage_start = time.time()
 
-        if LLM_BACKEND == "llamacpp":
+        if JUDGE_SERVICE:
+            pass  # hosted: no local judge model to load
+        elif _judge_uses_api():
+            print(f"[{stage}] Judge calls use the hosted judge API provider ({JUDGE_API_BASE_URL}, model {JUDGE_MODEL}).")
+        elif LLM_BACKEND == "llamacpp":
             if not _ensure_llama_server_for_role("judge", stage):
                 sys.exit(1)
         else:
@@ -2957,9 +3337,14 @@ def run_stage_verify(stream_folder):
             print(f"Trimmed {before_trim - len(highlights)} low-scoring candidate(s) before verification")
 
         transcript_blocks_by_part = build_transcript_blocks_by_part(stream_folder)
-        verified, total_items, total_parsed = verify_candidates(
-            highlights, transcript_blocks_by_part, VERIFY_PROMPT_HEADER, stream_folder
-        )
+        if JUDGE_SERVICE:
+            rate_with_service(highlights, transcript_blocks_by_part)
+            verified = drop_unsupported(highlights)
+            total_items = total_parsed = len(highlights)
+        else:
+            verified, total_items, total_parsed = verify_candidates(
+                highlights, transcript_blocks_by_part, VERIFY_PROMPT_HEADER, stream_folder
+            )
 
         coverage_ratio = (total_parsed / total_items) if total_items else 1.0
         if total_items > 0 and coverage_ratio < VERIFY_MIN_COVERAGE_RATIO:
@@ -2981,12 +3366,30 @@ def run_stage_verify(stream_folder):
         record_stage_stats(stream_folder, stage, time.time() - stage_start)
         print(f"Saved {len(verified)} candidate(s)")
 
+def run_stage_judge_service(stream_folder):
+    """The judge stage when Jev or Nace rates the clips instead of an LLM."""
+    stage = "judge"
+    with stage_log(stream_folder, stage):
+        stage_start = time.time()
+        highlights = require_checkpoint(stream_folder, STAGE_CHECKPOINT_NAMES["verify"], stage)
+        print(f"Running judge stage with {len(highlights)} candidates...")
+        rate_with_service(highlights, build_transcript_blocks_by_part(stream_folder))
+        final_highlights = rank_by_service(highlights, TOP_N)
+
+        save_checkpoint(stream_folder, STAGE_CHECKPOINT_NAMES[stage], final_highlights)
+        record_stage_stats(stream_folder, stage, time.time() - stage_start)
+        print(f"Saved {len(final_highlights)} final candidate(s)")
+
 def run_stage_judge(stream_folder):
+    if JUDGE_SERVICE:
+        return run_stage_judge_service(stream_folder)
     stage = "judge"
     with stage_log(stream_folder, stage):
         stage_start = time.time()
 
-        if LLM_BACKEND == "llamacpp":
+        if _judge_uses_api():
+            print(f"[{stage}] Judge calls use the hosted judge API provider ({JUDGE_API_BASE_URL}, model {JUDGE_MODEL}).")
+        elif LLM_BACKEND == "llamacpp":
             if not _ensure_llama_server_for_role("judge", stage):
                 sys.exit(1)
         else:
@@ -3045,10 +3448,11 @@ def run_stage_export(stream_folder):
 
         stats = load_pipeline_stats(stream_folder)
         total_seconds = sum(stats.get("stage_seconds", {}).values())
+        call_name, time_name = ("hosted API", "the hosted API") if LLM_BACKEND == "api" else ("Ollama", "Ollama")
         print(
             f"Total pipeline time: {total_seconds / 60:.1f} min across all stages "
-            f"({stats.get('ollama_calls', 0)} Ollama call(s), "
-            f"{stats.get('ollama_seconds', 0) / 60:.1f} min in Ollama, "
+            f"({stats.get('ollama_calls', 0)} {call_name} call(s), "
+            f"{stats.get('ollama_seconds', 0) / 60:.1f} min in {time_name}, "
             f"{stats.get('ollama_retries', 0)} retry/retries)"
         )
         for s, seconds in stats.get("stage_seconds", {}).items():
@@ -3143,26 +3547,50 @@ def main():
     print("Stream Folder:", stream_folder)
     print()
 
+    # Before any checkpoint is touched, export included: its stats need it too.
+    if _hosted_api_active():
+        global _API_REPLIES_DIR, _API_REUSE_REPLIES
+        _llm_api()
+        _API_REPLIES_DIR = os.path.join(step_subdir(stream_folder, 5), "api_replies")
+        _API_REUSE_REPLIES = args.stage is None
+
     # Export needs no LLM, so a forced --stage export (5f) must run even when
     # the LLM server is down; every other path still requires the server (or
     # its GGUF files) up front. For llamacpp the server is managed per-stage,
     # so just check that the GGUF paths exist rather than requiring /health.
     if args.stage != "export":
-        if LLM_BACKEND == "llamacpp":
-            roles = ["discovery", "judge"] if args.stage is None else (["discovery"] if args.stage in ("discovery", "audioscan") else ["judge"])
-            missing = []
-            for role in roles:
-                needed = _llama_resolve_model(role)
-                if not needed or not Path(needed).exists():
-                    missing.append((role, needed or "(empty)"))
-            if missing:
-                for role, needed in missing:
-                    print(f"     [ERROR] llama.cpp GGUF not found for role '{role}': {needed}")
-                print("             Set LLAMA_DISCOVERY_MODEL_PATH / LLAMA_JUDGE_MODEL_PATH (or LLAMA_MODEL_PATH) in pipeline_config.py")
-                # dedupe single-GGUF mode where both roles resolve to same missing path
+        judge_api = _judge_uses_api()
+        needs_main = not (judge_api and args.stage in ("verify", "judge"))
+        uses_judge = args.stage in (None, "verify", "judge")
+        if needs_main:
+            if LLM_BACKEND == "llamacpp":
+                roles = ["discovery", "judge"] if args.stage is None else (["discovery"] if args.stage in ("discovery", "audioscan") else ["judge"])
+                if judge_api:
+                    roles = [role for role in roles if role != "judge"]
+                missing = []
+                for role in roles:
+                    needed = _llama_resolve_model(role)
+                    if not needed or not Path(needed).exists():
+                        missing.append((role, needed or "(empty)"))
+                if missing:
+                    for role, needed in missing:
+                        print(f"     [ERROR] llama.cpp GGUF not found for role '{role}': {needed}")
+                    print("             Set LLAMA_DISCOVERY_MODEL_PATH / LLAMA_JUDGE_MODEL_PATH (or LLAMA_MODEL_PATH) in pipeline_config.py")
+                    # dedupe single-GGUF mode where both roles resolve to same missing path
+                    return 1
+            elif not require_ollama_ready(OLLAMA_URL):
                 return 1
-        elif not require_ollama_ready(OLLAMA_URL):
+        if uses_judge and not _require_judge_api_ready():
             return 1
+
+        if JUDGE_SERVICE and args.stage in (None, "verify", "judge"):
+            judge_service = _judge_service()
+            problem = judge_service.readiness_problem(JUDGE_SERVICE, JUDGE_SERVICE_MODEL, NACE_PLAN)
+            if problem:
+                print(f"     [ERROR] {problem}")
+                return 1
+            service = judge_service.SERVICES[JUDGE_SERVICE]
+            print(f"Clip titles, reasons and transcript text will be sent to {service.name} ({JUDGE_SERVICE_MODEL}).")
 
     if args.stage:
         run_single_stage_forced(stream_folder, args.stage)

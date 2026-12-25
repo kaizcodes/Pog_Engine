@@ -128,7 +128,72 @@ DISCOVERY_NUM_PREDICT = _env_int("HIGHLIGHT_DISCOVERY_NUM_PREDICT", 2000)
 # model split collapses. Launch llama-server before Step 5; the analyzer only
 # preflights /health and never starts or stops the server itself (same policy
 # as Ollama since 2026-08-21).
+# "api" is opt-in: the text prompts (with the transcript text in them) go to a
+# hosted OpenAI-compatible endpoint at API_BASE_URL, using the user's own key.
 LLM_BACKEND = os.environ.get("LLM_BACKEND", "ollama").strip().lower()
+# The API key is deliberately NOT a setting: settings Save and the updater copy
+# this file around. llm_api.py reads it from the POG_API_KEY environment
+# variable or from Windows Credential Manager (one entry per API host).
+API_BASE_URL = os.environ.get("HIGHLIGHT_API_BASE_URL", "https://api.openai.com/v1")
+API_MODEL = os.environ.get("HIGHLIGHT_API_MODEL", "gpt-6-luna")
+# Empty = same as API_MODEL.
+API_JUDGE_MODEL = os.environ.get("HIGHLIGHT_API_JUDGE_MODEL", "")
+API_JUDGE_MODEL = API_JUDGE_MODEL or ""  # Save writes an empty field as None
+API_REASONING_EFFORT = os.environ.get("HIGHLIGHT_API_REASONING_EFFORT", "none")
+# Normalised here for every reader; a blank saved field (None) means "none".
+API_REASONING_EFFORT = (API_REASONING_EFFORT or "").strip().lower() or "none"
+API_MAX_REQUESTS = _env_int("HIGHLIGHT_API_MAX_REQUESTS", 300)
+# OpenAI's flex tier: half price, slower, not offered for every model. When it
+# has no room, that request is sent again at the normal price.
+API_FLEX = _env_bool("HIGHLIGHT_API_FLEX", False)
+
+# Optional separate hosted provider for the judge role (verify + judge stages),
+# independent of LLM_BACKEND. "same" (default) keeps LLM_BACKEND for both
+# roles; "api" sends only the judge prompts to JUDGE_API_BASE_URL/JUDGE_API_MODEL
+# with the key under POG_JUDGE_API_KEY (or the Credential Manager entry for that
+# host). Discovery and audio-scan titling still use LLM_BACKEND.
+JUDGE_BACKEND = os.environ.get("HIGHLIGHT_JUDGE_BACKEND", "same").strip().lower()
+JUDGE_API_BASE_URL = os.environ.get("HIGHLIGHT_JUDGE_API_BASE_URL", "")
+JUDGE_API_BASE_URL = (JUDGE_API_BASE_URL or "").strip()
+JUDGE_API_MODEL = os.environ.get("HIGHLIGHT_JUDGE_API_MODEL", "")
+JUDGE_API_MODEL = JUDGE_API_MODEL or ""
+JUDGE_API_KEY_ENV = "POG_JUDGE_API_KEY"
+
+
+def active_models() -> tuple[str, str]:
+    """(discovery model, judge model) for the configured backends."""
+    if LLM_BACKEND == "api":
+        discovery = (API_MODEL or "").strip()
+        judge = API_JUDGE_MODEL.strip() or discovery
+    else:
+        discovery, judge = MODEL, JUDGE_MODEL
+    if JUDGE_BACKEND == "api" and JUDGE_SERVICE not in ("jev", "nace"):
+        judge = (JUDGE_API_MODEL or "").strip()
+    return discovery, judge
+
+
+# Who checks and ranks the clips after discovery. "llm" = the judge model of the
+# backend above. "jev" (TypeSafe) and "nace" (Nace Drex) are hosted models that
+# answer yes/no questions about each clip; see judge_service.py.
+JUDGE_SERVICE = os.environ.get("HIGHLIGHT_JUDGE_SERVICE", "llm").strip().lower()
+# jev-latest still means 1.14, so the newest release is named here.
+JEV_MODEL = os.environ.get("HIGHLIGHT_JEV_MODEL", "jev-1.16.0") or "jev-1.16.0"
+NACE_MODEL = os.environ.get("HIGHLIGHT_NACE_MODEL", "drex-latest") or "drex-latest"
+# "free" or "paid": sets how fast requests are sent, see judge_service.py.
+NACE_PLAN = os.environ.get("HIGHLIGHT_NACE_PLAN", "free").strip().lower()
+
+
+def active_judge_service() -> tuple[str, str]:
+    """(service, model) when Jev or Nace judges the clips, else two empty strings."""
+    model = {"jev": JEV_MODEL, "nace": NACE_MODEL}.get(JUDGE_SERVICE)
+    return (JUDGE_SERVICE, model.strip()) if model else ("", "")
+
+
+def judge_uses_api() -> bool:
+    """True when verify/judge run on the separate JUDGE_API_* provider."""
+    return JUDGE_BACKEND == "api" and not active_judge_service()[0]
+
+
 LLAMA_SERVER_URL = os.environ.get("LLAMA_SERVER_URL", "http://localhost:8080")
 # Two-model support for llama.cpp: discovery and judge can use different GGUFs.
 # The server is managed by the pipeline - it starts with the discovery model,
@@ -399,25 +464,83 @@ BIG_STEP_LABELS = (
 # env is the environment variable used by the corresponding definition above.
 # Keep environment names unique.
 EDITABLE_PARAMS = [
-    # --- LLM backend ---
-    {"key": "LLM_BACKEND", "env": "LLM_BACKEND", "kind": "backend", "stage": "LLM backend",
+    # --- LLM backend: the box at the top, only the rows of the current choices ---
+    # Two groups, finding then ranking. Each goes: service, connection and key, model.
+    {"key": "LLM_BACKEND", "env": "LLM_BACKEND", "kind": "choice", "choices": ["ollama", "llamacpp", "api"], "stage": "LLM backend",
      "label": "LLM backend (LLM_BACKEND)",
-     "help": "ollama = Ollama daemon with separate discovery/judge models. llamacpp = managed llama-server that hot-swaps GGUFs (discovery GGUF then judge GGUF, matching Ollama's unload/load)."},
+     "help": {
+         "ollama": "Finds the clips on this PC with Ollama.",
+         "llamacpp": "Finds the clips on this PC with llama.cpp. Choose the GGUF files below.",
+         "api": "Finds the clips at a hosted provider with your own key. The provider gets the transcript text and bills you."}},
+    {"key": "API_BASE_URL", "env": "HIGHLIGHT_API_BASE_URL", "kind": "text", "suggestions": {
+        "https://api.openai.com/v1": "gpt-6-luna",
+        "https://api.anthropic.com/v1": "claude-haiku-5-5",
+        "https://openrouter.ai/api/v1": "openai/gpt-6-luna"}, "stage": "LLM backend",
+     "label": "LLM address (API_BASE_URL)",
+     "help": "Pick OpenAI, Claude or OpenRouter, or type the address of any OpenAI-compatible provider."},
     {"key": "LLAMA_SERVER_URL", "env": "LLAMA_SERVER_URL", "kind": "text", "stage": "LLM backend",
-     "label": "llama.cpp server URL (LLAMA_SERVER_URL)",
-     "help": "Base URL for the managed llama-server. The pipeline starts/stops the server itself, so this is just the host:port it binds to (default http://localhost:8080). Only used when LLM_BACKEND is llamacpp."},
-    {"key": "LLAMA_DISCOVERY_MODEL_PATH", "env": "LLAMA_DISCOVERY_MODEL_PATH", "kind": "text", "stage": "LLM backend",
-     "label": "llama.cpp discovery GGUF (LLAMA_DISCOVERY_MODEL_PATH)",
-     "help": "GGUF for discovery passes and audio-scan titling. Falls back to LLAMA_MODEL_PATH if empty (single-GGUF mode). Pipeline starts the server with this before discovery, then restarts with the judge GGUF for verify/judge."},
-    {"key": "LLAMA_JUDGE_MODEL_PATH", "env": "LLAMA_JUDGE_MODEL_PATH", "kind": "text", "stage": "LLM backend",
-     "label": "llama.cpp judge GGUF (LLAMA_JUDGE_MODEL_PATH)",
-     "help": "GGUF for verify/judge. Falls back to LLAMA_MODEL_PATH/discovery path if empty. Pipeline hot-swaps to this after the emotion stage to free VRAM."},
-    {"key": "LLAMA_MODEL_PATH", "env": "LLAMA_MODEL_PATH", "kind": "text", "stage": "LLM backend",
-     "label": "llama.cpp GGUF fallback (LLAMA_MODEL_PATH)",
-     "help": "Legacy single-GGUF path. Used when per-role paths are empty. Kept for backward compat."},
+     "label": "Server address (LLAMA_SERVER_URL)",
+     "help": "Pog Engine starts and stops llama-server itself at this address."},
     {"key": "LLAMA_CONTEXT_SIZE", "env": "LLAMA_CONTEXT_SIZE", "kind": "int", "stage": "LLM backend",
-     "label": "llama.cpp context size (LLAMA_CONTEXT_SIZE, tokens)",
-     "help": "Server-launch context window (-c) for both roles. Only used when LLM_BACKEND is llamacpp."},
+     "label": "Context window (LLAMA_CONTEXT_SIZE, tokens)",
+     "help": "The -c value llama-server starts with, for both models."},
+    {"key": "LLAMA_MODEL_PATH", "env": "LLAMA_MODEL_PATH", "kind": "path", "stage": "LLM backend",
+     "label": "GGUF for both (LLAMA_MODEL_PATH)",
+     "help": "Used when the Discovery GGUF below is empty."},
+    {"key": "MODEL", "env": "HIGHLIGHT_MODEL", "kind": "model", "stage": "LLM backend",
+     "label": "Discovery model (MODEL)",
+     "help": "Reads the transcript and finds the clips. Pick one that fits in your VRAM: 8b to 14b suits a 10 GB card."},
+    {"key": "API_MODEL", "env": "HIGHLIGHT_API_MODEL", "kind": "text", "stage": "LLM backend",
+     "label": "Discovery model (API_MODEL)",
+     "help": "Finds the clips. Type the name as the provider spells it; OpenRouter names contain a '/'."},
+    {"key": "LLAMA_DISCOVERY_MODEL_PATH", "env": "LLAMA_DISCOVERY_MODEL_PATH", "kind": "path", "stage": "LLM backend",
+     "label": "Discovery GGUF (LLAMA_DISCOVERY_MODEL_PATH)",
+     "help": "Finds the clips and titles the audio-scan ones."},
+    {"key": "JUDGE_SERVICE", "env": "HIGHLIGHT_JUDGE_SERVICE", "kind": "choice", "choices": ["llm", "jev", "nace"], "stage": "LLM backend",
+     "label": "Judge (JUDGE_SERVICE)",
+     "help": {
+         "llm": "The LLM backend also checks and ranks the clips. Or pick jev or nace: hosted, fast and made for this.",
+         "jev": "TypeSafe Jev checks and ranks the clips. It gets their titles, reasons and nearby transcript text.",
+         "nace": "Nace Drex checks and ranks the clips. It gets their titles, reasons and nearby transcript text."}},
+     {"key": "JUDGE_BACKEND", "env": "HIGHLIGHT_JUDGE_BACKEND", "kind": "choice", "choices": ["same", "api"], "stage": "LLM backend",
+      "label": "Judge provider (JUDGE_BACKEND)",
+      "help": {
+          "same": "The LLM backend above also checks and ranks the clips.",
+          "api": "A separate hosted provider checks and ranks the clips. Set its address, model and key below."}},
+     {"key": "JUDGE_API_BASE_URL", "env": "HIGHLIGHT_JUDGE_API_BASE_URL", "kind": "text", "stage": "LLM backend",
+      "label": "Judge API address (JUDGE_API_BASE_URL)",
+      "help": "OpenAI-compatible address of the judge provider, for example https://api.perplexity.ai. For OpenRouter Decisions models such as Perplexity Decider, use https://openrouter.ai/api/v1/decisions."},
+     {"key": "JUDGE_API_MODEL", "env": "HIGHLIGHT_JUDGE_API_MODEL", "kind": "text", "stage": "LLM backend",
+      "label": "Judge model (JUDGE_API_MODEL)",
+      "help": "Model name as the judge provider spells it. OpenRouter Decisions example: perplexity/pplx-decider-v1.3:free."},
+    {"key": "NACE_PLAN", "env": "HIGHLIGHT_NACE_PLAN", "kind": "choice", "choices": ["free", "paid"], "stage": "LLM backend",
+     "label": "Nace plan (NACE_PLAN)",
+     "help": "free = up to 120 requests a minute. paid = up to 1200; your account is paid after its first top-up."},
+    {"key": "JUDGE_MODEL", "env": "HIGHLIGHT_JUDGE_MODEL", "kind": "model", "stage": "LLM backend",
+     "label": "Judge model (JUDGE_MODEL)",
+     "help": "Checks and ranks the clips. Pick the smartest model your PC can run; big ones need about 16 GB of free RAM."},
+    {"key": "API_JUDGE_MODEL", "env": "HIGHLIGHT_API_JUDGE_MODEL", "kind": "text", "stage": "LLM backend",
+     "label": "Judge model (API_JUDGE_MODEL)",
+     "help": "Checks and ranks the clips. Leave empty to use the discovery model."},
+    {"key": "LLAMA_JUDGE_MODEL_PATH", "env": "LLAMA_JUDGE_MODEL_PATH", "kind": "path", "stage": "LLM backend",
+     "label": "Judge GGUF (LLAMA_JUDGE_MODEL_PATH)",
+     "help": "Checks and ranks the clips. Pog Engine swaps to it when discovery is done."},
+    {"key": "JEV_MODEL", "env": "HIGHLIGHT_JEV_MODEL", "kind": "text", "stage": "LLM backend",
+     "label": "Judge model (JEV_MODEL)",
+     "help": "Type any Jev model. jev-1.16.0 is the newest release (December 2026)."},
+    {"key": "NACE_MODEL", "env": "HIGHLIGHT_NACE_MODEL", "kind": "text", "stage": "LLM backend",
+     "label": "Judge model (NACE_MODEL)",
+     "help": "Type any Drex model. drex-latest is always the newest one Nace serves."},
+    # --- Hosted extras: in the list, shown while a hosted model is chosen ---
+    {"key": "API_REASONING_EFFORT", "env": "HIGHLIGHT_API_REASONING_EFFORT", "kind": "text", "stage": "Hosted API options",
+     "label": "Reasoning effort (API_REASONING_EFFORT)",
+     "help": "none is cheapest. low, medium and high are passed to the provider, and reasoning is billed as output. Applies to the main hosted provider and the judge API provider."},
+    {"key": "API_MAX_REQUESTS", "env": "HIGHLIGHT_API_MAX_REQUESTS", "kind": "int", "stage": "Hosted API options",
+     "label": "Request cap (API_MAX_REQUESTS)",
+     "help": "The run stops instead of sending more paid requests than this."},
+    {"key": "API_FLEX", "env": "HIGHLIGHT_API_FLEX", "kind": "bool", "stage": "Hosted API options",
+     "label": "OpenAI flex tier (API_FLEX)",
+     "help": "Half price but slower; good for overnight runs. OpenAI only, and not for every model (gpt-6-luna supports it)."},
     # --- General pipeline behavior ---
     {"key": "AUTO_SLEEP_AFTER_PIPELINE", "env": "AUTO_SLEEP_AFTER_PIPELINE", "kind": "bool", "stage": "General",
      "label": "Put PC to sleep after pipeline completes",
@@ -456,13 +579,6 @@ EDITABLE_PARAMS = [
     {"key": "TRANSCRIPTION_MAX_CONTEXT", "env": "TRANSCRIPTION_MAX_CONTEXT", "kind": "int", "stage": "Transcription",
      "label": "Whisper text-context carry-over (TRANSCRIPTION_MAX_CONTEXT)",
      "help": "Previous-window text fed back into the decoder. 0 decodes every 30 s window independently, which stops repeat loops that erase minutes of speech. -1 is whisper.cpp's default (unlimited carry-over, loop-prone). Changing it re-decodes existing chunk SRTs once."},
-    # --- Models (per-step role assignment) ---
-    {"key": "MODEL",            "env": "HIGHLIGHT_MODEL",            "kind": "model", "stage": "Models",
-     "label": "Discovery / audio-titling model (MODEL)",
-     "help": "Reads each transcript chunk and proposes highlight candidates, plus writes audio-scan clip titles. Long context, less careful reasoning - so this role wants a model that fits your VRAM fully and runs fast. Light models (8b/9b/14b) hold 8192 ctx on a 10 GB card; anything past ~10 GB of weights partial-offloads to CPU and slows every discovery pass. Scan auto-applies the matching tuning on selection."},
-    {"key": "JUDGE_MODEL",      "env": "HIGHLIGHT_JUDGE_MODEL",      "kind": "model", "stage": "Models",
-     "label": "Judge / verify model (JUDGE_MODEL)",
-     "help": "Verify and judge ranking. Shorter prompts, careful structured output - so this role wants the smartest dense model your machine can hold. Must support /api/chat with think:false. Dense weights run every parameter per token (accurate but slower under offload); MoE weights fire a fraction per token (cheaper per token but bigger on disk/RAM). Big models need ~16 GB free RAM for partial offload - the pre-flight warns before loading."},
     # --- Ollama connection / generation budget ---
     {"key": "DISCOVERY_NUM_CTX", "env": "HIGHLIGHT_DISCOVERY_NUM_CTX", "kind": "int", "stage": "Ollama",
      "label": "Discovery context window (DISCOVERY_NUM_CTX, tokens)",
@@ -778,9 +894,32 @@ def list_ollama_models() -> tuple[list[str], str | None]:
             names.append(name)
     return names, None
 
+def _api_readiness_problem(base_url: str) -> str | None:
+    """None when the hosted API is ready, else llm_api's one-line fix.
+
+    Free requests only. The judge model is checked without a second probe.
+    """
+    import llm_api  # here so the local backends never depend on it
+
+    discovery, judge = active_models()
+    problem = llm_api.readiness_problem(base_url, discovery)
+    if problem is None and judge != discovery:
+        if judge_uses_api():
+            problem = llm_api.readiness_problem(
+                JUDGE_API_BASE_URL, JUDGE_API_MODEL, probe=False,
+                key_env=JUDGE_API_KEY_ENV, url_name="JUDGE_API_BASE_URL",
+                model_name="JUDGE_API_MODEL")
+        else:
+            problem = llm_api.readiness_problem(base_url, judge, probe=False)
+    return problem
+
+
 def llm_is_reachable(base_url: str, timeout: float = 3) -> bool:
     """True only when the active backend's server answers its health endpoint:
-    Ollama /api/version, llama-server /health."""
+    Ollama /api/version, llama-server /health. For api, True when llm_api finds
+    no readiness problem (``timeout`` does not apply)."""
+    if LLM_BACKEND == "api":
+        return _api_readiness_problem(base_url) is None
     try:
         if LLM_BACKEND == "llamacpp":
             response = requests.get(base_url.rstrip("/") + "/health", timeout=timeout)
@@ -793,6 +932,13 @@ def llm_is_reachable(base_url: str, timeout: float = 3) -> bool:
 
 
 def llm_not_ready_message(base_url: str) -> str:
+    if LLM_BACKEND == "api":
+        problem = _api_readiness_problem(base_url) or "the readiness check failed; try again."
+        return (
+            f"The hosted API is not ready: {problem}\n"
+            "Close the RunAll GUI, fix this (API settings and key are in ConfigurePogEngine.bat), "
+            "then run 6_RunAllSteps.bat again."
+        )
     if LLM_BACKEND == "llamacpp":
         return (
             f"llama-server is not active at {base_url}.\n"

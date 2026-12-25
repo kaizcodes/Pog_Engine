@@ -1,10 +1,10 @@
 # Pog Engine
 
-**Pog Engine** is an AI-powered pipeline for analyzing virality in OBS or stream VODs. It transcribes your content, finds potential viral moments using **offline LLMs, speech emotion recognition, and audio analysis**, then exports ranked highlights as **DaVinci Resolve timeline markers**.
+**Pog Engine** is an AI-powered pipeline for analyzing virality in OBS or stream VODs. It transcribes your content, finds potential viral moments using **LLMs, speech emotion recognition, and audio analysis**, then exports ranked highlights as **DaVinci Resolve timeline markers**.
 
 Finish your stream, run Pog Engine, and get your best moments without scrubbing through hours of footage.
 
-**100% offline. Your data never leave your PC and cannot be used to train AI.**
+**Fully offline by default.** The optional [hosted API mode](#using-a-hosted-api-instead-of-ollama-optional) and [hosted judge](#using-jev-or-nace-as-the-judge-optional) send transcript text and generated titles to the provider you pick, never audio or video.
 
 Built by solo content creator, for solo content creators & editors.
 
@@ -94,6 +94,73 @@ You can change the presets model I have written to use on my own machine and I k
 
 You can adjust whisper parameters if you know the parameters works for you specifically.
 
+## Using a hosted API instead of Ollama (optional)
+
+This is for you if you don't have a GPU that can handle the LLM stages. You don't need to install Ollama.
+
+Transcription and emotion scoring still run on your PC. Only the LLM stages use the API.
+
+1. Get an API key from your provider and set a spending limit there
+2. Launch **ConfigurePogEngine.bat**
+3. In the **LLM backend** box, choose `api`. The address and key rows appear
+4. Pick or type the address, paste your key and click **Save key**
+5. The model boxes unlock. Type the model you want, or keep the suggested one
+6. Click **Test**. It sends each model one tiny question, so you know the key and model work before a long run
+7. Click **Save to pipeline_config.py**
+
+Example values:
+
+| Provider | Address | Model |
+|---|---|---|
+| OpenAI | `https://api.openai.com/v1` | `gpt-6-luna` |
+| Claude | `https://api.anthropic.com/v1` | `claude-haiku-5-5` |
+| OpenRouter | `https://openrouter.ai/api/v1` | `openai/gpt-6-luna` |
+
+You can set a `POG_API_KEY` environment variable instead of saving the key. If you have both, `POG_API_KEY` is used.
+
+**Cost:** about $0.10 or less for a 5-hour VOD on `gpt-6-luna` at December 2026 prices. Other models can cost a lot more. Check the current prices, and set a spending limit with your provider.
+
+To keep it low, Pog Engine:
+- Sends each transcript part once at full price. The next passes reuse it at the provider's cached price, where the provider supports it.
+- Saves finished replies in `step5_analyze_highlights/api_replies`. If you stop a run and start it again, you don't pay for them twice. Delete that folder to ask the model again.
+- Can use OpenAI's **flex** tier, which is half price but slower. Turn on `API_FLEX` in the configurator for overnight runs.
+
+Claude's address gives no cached price, and Claude bills its thinking as output. Anthropic calls this OpenAI-style address a way to try its models, not a long-term solution.
+
+**Your key:** **Save key** stores it in Windows Credential Manager. Other programs running under your Windows account could read it.
+
+**Your privacy:**
+- Transcript text, generated titles and timestamps are sent to the provider. Audio and video are never sent.
+- If your VOD has a single audio track, other people's voices can end up in the transcript, and that text is sent too.
+- Data policies differ between providers. OpenAI states that API data is not used for training by default. Free tiers and some hosts may train on your text. Read your provider's policy first.
+
+## Using a separate judge provider (optional)
+
+Verification and judging can use a different hosted provider from the one that finds clips.
+
+1. Launch **ConfigurePogEngine.bat**
+2. In the **LLM backend** box, set **Judge provider** to `api`
+3. Enter the judge provider address and model, paste its key, and click **Save key** next to the judge address
+4. Click **Test** to send the judge one tiny question, then **Save to pipeline_config.py**
+
+For an OpenRouter Decisions model such as Perplexity Decider, use `https://openrouter.ai/api/v1/decisions` as the judge address and `perplexity/pplx-decider-v1.3:free` as the model. Decisions endpoints do not use chat completions: verification asks for a calibrated probability and judging asks for a 1-10 score.
+
+You can set `POG_JUDGE_API_KEY` instead of saving the judge key. Only verification and judging use this provider; discovery and audio-scan titling stay on the main LLM backend.
+
+## Using Jev or Nace as the judge (optional)
+
+[TypeSafe Jev](https://docs.typesafe.ai/) and [Nace Drex](https://console.nace.ai/docs/drex/quickstart) are small hosted models that answer yes/no questions. They can check and rank your clips in seconds, but they can't find clips, so Ollama or a hosted API still does that part.
+
+1. Launch **ConfigurePogEngine.bat**
+2. In the **LLM backend** box, set **Judge** to `jev` or `nace`
+3. Paste your key and click **Save key**. The judge model unlocks, already set to the newest one. You can type another. Click **Test** to try it
+4. For Nace, set the plan to `free` or `paid`. This keeps requests inside your account's rate limit
+5. Click **Save to pipeline_config.py**
+
+A VOD with 150 candidates needs 30 requests and about 65,000 input tokens. That is less than $0.01 on either service at December 2026 prices, and it fits in the free Nace plan without waiting.
+
+Clip titles, reasons and the transcript text around each clip are sent to the service. You can set `TYPESAFE_API_KEY` or `NACE_API_KEY` instead of saving a key.
+
 ## Updating Pog Engine:
 
 If you are on v.1, please remove everything inside of your current install of Pog Engine.
@@ -108,6 +175,9 @@ kept in `update_backup_<release>_<date>/` so you can undo by copying them back.
 Useful flags: `Update_PogEngine.bat --check-only` (just show versions),
 `--ref v2.0.1` (update to a specific release), `--yes` (skip the confirm
 prompt), `--force` (re-apply even when versions match).
+
+An older updater does not know about `llm_api.py`. If it is missing after
+you update, run `Update_PogEngine.bat --force` once.
 
 ## Companion tools (COMING SOON): 
 These are scripts that I wrote to speed up your editing process, you can buy the full pack here:

@@ -28,9 +28,13 @@ from pipeline_config import (
     BIG_STEP_LABELS,
     EMOTION_ENABLED,
     EMOTION_MODEL_ID,
-    JUDGE_MODEL,
-    MODEL,
     LLM_BACKEND,
+    API_BASE_URL,
+    JUDGE_API_BASE_URL,
+    JUDGE_API_MODEL,
+    judge_uses_api,
+    active_judge_service,
+    active_models,
     LLAMA_SERVER_URL, LLAMA_MODEL_PATH, LLAMA_DISCOVERY_MODEL_PATH, LLAMA_JUDGE_MODEL_PATH, LLAMA_CONTEXT_SIZE,
     NOISE_GATE_ATTACK_MS,
     NOISE_GATE_RATIO,
@@ -53,6 +57,11 @@ from pipeline_config import (
     ollama_is_reachable,
     ollama_not_ready_message,
 )
+
+# The models the active backend really uses (the hosted pair when it is "api"),
+# for step labels, the Step 5 preflight and the unload on Stop.
+MODEL, JUDGE_MODEL = active_models()
+JUDGE_LABEL = active_judge_service()[1] or JUDGE_MODEL
 
 DEFAULT_CHUNK_MINUTES = 25
 MIN_REPEAT_SENTENCE_WORDS = 3
@@ -1699,7 +1708,7 @@ def make_llama_server_bat() -> str:
     organize_video() so the VOD folder always has the current config snapshot.
     For the managed two-model mode the pipeline itself starts/stops the server
     and hot-swaps GGUFs (discovery -> judge) - this bat is only for manual
-    testing. Harmless when LLM_BACKEND is ollama."""
+    testing. Harmless when LLM_BACKEND is ollama or api."""
     # Parse host/port from LLAMA_SERVER_URL (default http://localhost:8080).
     url = LLAMA_SERVER_URL.strip()
     host = "127.0.0.1"
@@ -1764,7 +1773,7 @@ if "{LLM_BACKEND}"=="llamacpp" (
     echo This launcher is OPTIONAL - only for manual testing.
     echo For manual: it starts the discovery GGUF below. Edit for judge if needed.
 ) else (
-    echo NOTE: LLM_BACKEND is currently "ollama", so this launcher is not needed
+    echo NOTE: LLM_BACKEND is currently "{LLM_BACKEND}", so this launcher is not needed
     echo for this VOD. Switch to llamacpp in the configurator to use it.
 )
 echo.
@@ -1940,12 +1949,12 @@ ANALYSIS_STAGE_DETAILS = {
     },
     "5d. Verification": {
         "task": "Verification: checking candidates against transcript",
-        "model": f"Model: {JUDGE_MODEL}",
+        "model": f"Model: {JUDGE_LABEL}",
         "next": "Next: Judging — rank the candidate pool",
     },
     "5e. Judging": {
         "task": "Judging: ranking the candidate pool",
-        "model": f"Model: {JUDGE_MODEL}",
+        "model": f"Model: {JUDGE_LABEL}",
         "next": "Next: Export — write CSV, EDL, and run metadata",
     },
     "5f. Export": {
@@ -2047,7 +2056,7 @@ def _step_model_details(index: int, target_folder: Path | None = None) -> tuple[
         return "Process: regroup captions into transcript_part files", ""
     return (
         "Process: discovery → audio scan → emotion → verification → judging → export",
-        f"Models: {MODEL} / {JUDGE_MODEL} / {EMOTION_MODEL_ID if EMOTION_ENABLED else 'emotion disabled'}",
+        f"Models: {MODEL} / {JUDGE_LABEL} / {EMOTION_MODEL_ID if EMOTION_ENABLED else 'emotion disabled'}",
     )
 
 
@@ -4128,10 +4137,10 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
                 state["model"] = f"Title model when needed: {MODEL}"
             elif "verifying " in lowered:
                 state["task"] = "Running mini-process: Verification"
-                state["model"] = f"Model: {JUDGE_MODEL}"
+                state["model"] = f"Model: {JUDGE_LABEL}"
             elif "running judge stage" in lowered or "judging in " in lowered:
                 state["task"] = "Running mini-process: Judging"
-                state["model"] = f"Model: {JUDGE_MODEL}"
+                state["model"] = f"Model: {JUDGE_LABEL}"
             elif "loading ollama model" in lowered or (
                 "ollama model" in lowered and " ready in " in lowered
             ) or "llama-server model ready" in lowered:
@@ -4242,6 +4251,7 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
                 return True
 
         if step.bat_name == "5_AnalyzeHighlights.bat":
+            judge_api = judge_uses_api()
             if LLM_BACKEND == "llamacpp":
                 # Managed server: pipeline will start/stop llama-server itself and hot-swap
                 # GGUFs between discovery and judge. Just verify the GGUF files exist;
@@ -4261,7 +4271,7 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
                     return (LLAMA_MODEL_PATH or "").strip()
                 missing = []
                 seen_paths: set[str] = set()
-                for role in ("discovery", "judge"):
+                for role in (("discovery",) if judge_api else ("discovery", "judge")):
                     pp = _resolve_llama(role)
                     if pp in seen_paths:
                         continue
@@ -4278,6 +4288,35 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
                     events.put(("ollama_unavailable", message))
                     events.put(("failed", message))
                     return False
+            elif LLM_BACKEND == "api":
+                # Hosted API: only free checks (address, model, key). Imported
+                # here so the local backends never depend on llm_api.py.
+                try:
+                    import llm_api
+                except ImportError as exc:
+                    message = f"Could not load llm_api.py for the hosted API: {exc}\nRun Update_PogEngine.bat --force to restore it."
+                else:
+                    message = None
+                    if judge_api:
+                        message = llm_api.readiness_problem(API_BASE_URL, MODEL)
+                        if not message:
+                            message = llm_api.readiness_problem(
+                                JUDGE_API_BASE_URL, JUDGE_API_MODEL, probe=False,
+                                key_env=getattr(llm_api, "JUDGE_KEY_ENV", "POG_JUDGE_API_KEY"),
+                                url_name="JUDGE_API_BASE_URL", model_name="JUDGE_API_MODEL")
+                    else:
+                        for model_name in dict.fromkeys((MODEL, JUDGE_MODEL)):
+                            message = llm_api.readiness_problem(API_BASE_URL, model_name)
+                            if message:
+                                break
+                if message:
+                    record_duration("Failed")
+                    events.put(("status", (index, "Failed")))
+                    events.put(("detail", (index, "The hosted API must be ready before Step 5 can start.")))
+                    events.put(("log", f"\n--- {step.label} ---\n{message}\n"))
+                    events.put(("ollama_unavailable", message))
+                    events.put(("failed", message))
+                    return False
             else:
                 base_url = ollama_base_url(OLLAMA_URL)
                 if not ollama_is_reachable(base_url):
@@ -4285,6 +4324,25 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
                     record_duration("Failed")
                     events.put(("status", (index, "Failed")))
                     events.put(("detail", (index, "Ollama must be running before Step 5 can start.")))
+                    events.put(("log", f"\n--- {step.label} ---\n{message}\n"))
+                    events.put(("ollama_unavailable", message))
+                    events.put(("failed", message))
+                    return False
+
+            if LLM_BACKEND != "api" and judge_api:
+                try:
+                    import llm_api
+                except ImportError as exc:
+                    message = f"Could not load llm_api.py for the judge API: {exc}\nRun Update_PogEngine.bat --force to restore it."
+                else:
+                    message = llm_api.readiness_problem(
+                        JUDGE_API_BASE_URL, JUDGE_API_MODEL,
+                        key_env=getattr(llm_api, "JUDGE_KEY_ENV", "POG_JUDGE_API_KEY"),
+                        url_name="JUDGE_API_BASE_URL", model_name="JUDGE_API_MODEL")
+                if message:
+                    record_duration("Failed")
+                    events.put(("status", (index, "Failed")))
+                    events.put(("detail", (index, "The judge API must be ready before Step 5 can start.")))
                     events.put(("log", f"\n--- {step.label} ---\n{message}\n"))
                     events.put(("ollama_unavailable", message))
                     events.put(("failed", message))
@@ -4435,7 +4493,10 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
         if LLM_BACKEND == "llamacpp":
             events.put(("log", "[stop] llama-server keeps model resident (llamacpp backend - no unload).\n"))
             return
-        for model_name in (MODEL, JUDGE_MODEL):
+        if LLM_BACKEND == "api":
+            events.put(("log", "[stop] Hosted API backend - no local model to unload.\n"))
+            return
+        for model_name in ((MODEL,) if judge_uses_api() else (MODEL, JUDGE_MODEL)):
             try:
                 requests.post(
                     OLLAMA_URL,
@@ -4535,7 +4596,8 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
                 index, message = payload
                 update_step_detail(index, str(message))
             elif kind == "ollama_unavailable":
-                messagebox.showwarning("Ollama is not running", str(payload), parent=root)
+                title = "Hosted API is not ready" if LLM_BACKEND == "api" else "Ollama is not running"
+                messagebox.showwarning(title, str(payload), parent=root)
             elif kind == "output":
                 index, line = payload
                 append_log(line)
@@ -4566,9 +4628,10 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
                     f"Last fully completed step: {last_done}. "
                     "Run Run_Pog_Engine.bat again to continue from there.",
                 )
+                unload_note = "" if LLM_BACKEND == "api" else "Ollama models unloaded. "
                 append_log(
                     f"\nStopped by user. Last fully completed step: {last_done}.\n"
-                    "Ollama models unloaded. Run Run_Pog_Engine.bat again to continue.\n",
+                    f"{unload_note}Run Run_Pog_Engine.bat again to continue.\n",
                     "warning",
                 )
                 _disable_stop("STOPPED", GUI_ORANGE)
