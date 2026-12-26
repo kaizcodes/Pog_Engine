@@ -18,20 +18,20 @@ Built by solo content creator, for solo content creators & editors.
 - CUDA 12.4 compatible
 - Ollama capable of running:
   - `qwen3.5:9b-q4_K_M` (6.6GB, should fit on 8gb cards with headroom for context)
-  - More models in testing below, qwen3.5:9b should suffice on most machines.
+  - Smaller models like 4b also work but their quality will need to be tested (I don't have time)
 
 Built around an RTX 3080 (10GB VRAM). If you have more VRAM you can try using larger and smarter models.
 
-IF YOU ARE USING AMD GPU:
-- 8GB+ VRAM
+**IF YOU ARE USING AMD GPU**:
+- 8GB+ VRAM, 10GB recommended
 - **ROCm compatible, [list of cards that has ROCm support](https://rocm.docs.amd.com/projects/install-on-windows/en/latest/reference/system-requirements.html)**
 - You will be very slow during step 1 and 2 because they will be running on CPU, I can't find a workaround.
 - AMD SUPPORT WILL BE LIMITED BECAUSE I DON'T OWN AN AMD GPU.
 
 ## OBS Setup Requirement FOR LOCAL RECORDED VOD
 
-If you are using VODs downloaded from a streaming platform, you can skip this step.
-
+**If you are using VODs downloaded from a streaming platform, you can skip this step.
+**
 Pog Engine was written to work best with a locally recorded VOD with separated audio channels.
 
 Your OBS recording **must match the required configuration exactly**:
@@ -39,15 +39,15 @@ Your OBS recording **must match the required configuration exactly**:
 > <img width="1920" height="1404" alt="pog" src="https://github.com/user-attachments/assets/78af85a5-0b44-4fd7-8151-d6033ab1d802" />
 
 
-## 1. Installating Ollama:
+## 1. Installing Ollama:
 
 Install [Ollama](https://ollama.com/download/windows)
 
 After finish installing Ollama, LOGIN NOT REQUIRED.
 
-Open Command Prompt and type
+Open Command Prompt and type: ```ollama run qwen3.5:9b-q4_K_M```
 
-Download qwen3.5:9b-q4_K_M : ```ollama run qwen3.5:9b-q4_K_M```
+This downloads qwen3.5:9b-q4_K_M, and Ollama automatically picks up the model. 
 
 ## 2. Setting up Pog_Engine
 Get PogEngine.zip here
@@ -84,8 +84,20 @@ top50_highlights.edl (your highlight markers)
 
 You are welcomed to use any marker conversion tool to convert Davinci Resolve markers to use in other programs.
 
+## Known Issues:
+Please report any issues to the [issues tab](https://github.com/kaizcodes/Pog_Engine/issues).
 
-## Configure Pog Engine (ADVANCED USER ONLY)
+- Step 5 is unbearably slow.
+> Open Task Manager and see if your **GPU** is 100% usage, if it says CPU then you need to reinstall Ollama, you don't need to redownload the LLM model, Ollama breaks every now and then for some reason.
+
+## If you wish to support me
+You can buy me a coffee here: https://ko-fi.com/kaizuchaneru
+or check out my Twitch: https://www.twitch.tv/kaizuchaneru
+
+The money will be put into development and maintaining this project and any spare change will be donated to local orphanages.
+
+## ADVANCED USERS ##
+## Configure Pog Engine
 I made the default settings for Pog Engine to work on all machines, this configurator tool is more for advanced power users who want to tweak their parameters.
 
 Launch **ConfigurePogEngine.bat**
@@ -96,7 +108,7 @@ You can adjust whisper parameters if you know the parameters works for you speci
 
 ## Using a hosted API instead of Ollama (optional)
 
-This is for you if you don't have a GPU that can handle the LLM stages. You don't need to install Ollama.
+This is for you if you don't have a GPU that can handle the LLM stages, or you just want to use your subscription or use a SMARTER model. You don't need to install Ollama.
 
 Transcription and emotion scoring still run on your PC. Only the LLM stages use the API.
 
@@ -195,27 +207,6 @@ Subtitle to Marker
 >Turn keywords in transcription into markers to find words you say a lot during hype moments like "nice!", this feature is already included in Pog Engine, this script is here just in case the AI misjudged your hype moment so you can manually find these moments yourself.
 
 
-## Known Issues:
-Please report any issues to the [issues tab](https://github.com/kaizcodes/Pog_Engine/issues).
-
-- Step 5 is unbearably slow.
-> Open Task Manager and see if your **GPU** is 100% usage, if it says CPU then you need to reinstall Ollama
-
-## If you wish to support me
-You can buy me a coffee here: https://ko-fi.com/kaizuchaneru
-or check out my Twitch: https://www.twitch.tv/kaizuchaneru
-
-The money will be put into development and maintaining this project and any spare change will be donated to local orphanages.
-
-## TESTING OTHER MODELS:
-
-You can just change them in the configurator if you have it installed via Ollama
-
-Currently in testing:
-
-qwen3.6:35b-a3b-iq4 for judging, this model is a lot smarter and better than qwen3.5:9b but the problem is, it's slow, it needs 18gb vram, i only have 10, so 8 of it has to be offloaded to RAM and CPU.
-
-
 ## Tech Stack
 
 - Python 3.12
@@ -229,7 +220,7 @@ qwen3.6:35b-a3b-iq4 for judging, this model is a lot smarter and better than qwe
 
 <img width="656" height="180" alt="image" src="https://github.com/user-attachments/assets/0e03bcc3-31a0-4f13-be90-3da26305eeac" />
 
-I met him at an event before COVID, genuinely a cool guy.
+I met him at an event before COVID, genuinely a cool guy, literally made PogChamp.
 
 ## Pog Engine history:
 
