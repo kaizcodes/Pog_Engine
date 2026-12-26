@@ -30,8 +30,8 @@ Built around an RTX 3080 (10GB VRAM). If you have more VRAM you can try using la
 
 ## OBS Setup Requirement FOR LOCAL RECORDED VOD
 
-**If you are using VODs downloaded from a streaming platform, you can skip this step.
-**
+**If you are using VODs downloaded from a streaming platform, you can skip this step.**
+
 Pog Engine was written to work best with a locally recorded VOD with separated audio channels.
 
 Your OBS recording **must match the required configuration exactly**:
