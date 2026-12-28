@@ -81,6 +81,10 @@ VOD_**fixed**.srt (must have fixed in name)
 
 top50_highlights.edl (your highlight markers)
 
+When the run is finished, the Run All window shows the VOD with a marker for every
+highlight. Press **KEEP** on the ones you want and import **picked_markers.edl** to get
+only those.
+
 
 You are welcomed to use any marker conversion tool to convert Davinci Resolve markers to use in other programs.
 

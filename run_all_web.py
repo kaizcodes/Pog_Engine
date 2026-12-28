@@ -11,12 +11,16 @@ import json
 import mimetypes
 import threading
 from pathlib import Path
+from urllib.parse import quote
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "run_all_window.html"
 FONT = HERE / "Anton-Regular.ttf"
 PUMP_SECONDS = 0.08
 LOAD_TIMEOUT_SECONDS = 20
+# The page reads the VOD through this made-up host name. WebView2 answers it from
+# the VOD folder, for this window only. ".example" can never be a real site.
+VIDEO_HOST = "pog-engine-vod.example"
 
 
 def load_page() -> str:
@@ -104,11 +108,14 @@ class WebView:
 class Api:
     """The only calls the page can make. Names starting with _ are not exposed."""
 
-    def __init__(self, run, view: WebView, page_info: dict, images: list[Path]) -> None:
+    def __init__(self, run, view: WebView, page_info: dict, images: list[Path], review, choose) -> None:
         self._run = run
         self._view = view
         self._info = page_info
         self._images = images
+        self._review = review
+        self._choose = choose
+        self._choose_lock = threading.Lock()
         self._window = None
         self._started = threading.Event()
         self._closed = threading.Event()
@@ -131,6 +138,24 @@ class Api:
         kind = mimetypes.guess_type(path.name)[0] or "image/png"
         return f"data:{kind};base64,{base64.b64encode(path.read_bytes()).decode('ascii')}"
 
+    def review(self) -> dict | None:
+        """The ranked highlights and an address the page can play the VOD from."""
+        found = self._review()
+        if found is None:
+            return None
+        video = found["video"]
+        if video is not None:
+            found["video"] = f"https://{VIDEO_HOST}/{quote(video.name)}"
+        return found
+
+    def choose(self, rank: int, choice: str) -> dict:
+        """Keep, reject or clear one highlight. The page shows the error, if any."""
+        try:
+            with self._choose_lock:
+                return {"kept": self._choose(int(rank), str(choice))}
+        except OSError as exc:
+            return {"error": str(exc)}
+
     def fullscreen(self, on: bool) -> None:
         if bool(on) != self._fullscreen:
             self._fullscreen = bool(on)
@@ -152,7 +177,19 @@ class Api:
             pass  # the window is closing; logs are written by the run itself
 
 
-def show(run, page_info: dict, images: list[Path], colors: dict[str, str]) -> str | None:
+def share_folder(window, folder: Path) -> None:
+    """Let this window's page, and nothing else, read files from ``folder``."""
+    from Microsoft.Web.WebView2.Core import CoreWebView2HostResourceAccessKind
+    from System import Action
+
+    form = window.native
+    form.Invoke(Action(lambda: form.webview.CoreWebView2.SetVirtualHostNameToFolderMapping(
+        VIDEO_HOST, str(folder), CoreWebView2HostResourceAccessKind.Allow
+    )))
+
+
+def show(run, page_info: dict, images: list[Path], colors: dict[str, str],
+         review=lambda: None, choose=lambda rank, choice: 0) -> str | None:
     """Show the window until it is closed. Returns None, or, if the run was not
     started, the reason, so the caller can open the classic window instead."""
     reason = problem()
@@ -161,15 +198,27 @@ def show(run, page_info: dict, images: list[Path], colors: dict[str, str]) -> st
     import webview
 
     view = WebView(run, colors)
-    api = Api(run, view, page_info, images)
+    api = Api(run, view, page_info, images, review, choose)
     run.view = view
     window = webview.create_window(
-        "Run All  /  VOD Highlight Pipeline", html=load_page(), js_api=api,
+        "Run All  /  VOD Highlight Pipeline", html="<title>Run All</title>", js_api=api,
         width=1440, height=900, min_size=(1000, 660), maximized=True,
         background_color=colors["background"], text_select=True,
     )
     api._window = window
     window.events.closed += api._closed.set
+
+    def load_real_page() -> None:
+        # Folder sharing only reaches pages loaded after it was set up, so the
+        # window opens blank and gets its page here.
+        window.events.loaded -= load_real_page
+        try:
+            share_folder(window, run.target_folder)
+        except Exception as exc:
+            run.events.put(("log", f"[window] The video review will not play the VOD: {exc}\n"))
+        window.load_html(load_page())
+
+    window.events.loaded += load_real_page
 
     def give_up_if_blank() -> None:
         if not api._started.wait(LOAD_TIMEOUT_SECONDS) and not api._closed.is_set():

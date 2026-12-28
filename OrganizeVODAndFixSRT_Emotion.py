@@ -27,6 +27,8 @@ from pipeline_config import (
     step_subdir,
     AUTO_SLEEP_DELAY_SECONDS,
     RUN_ALL_WINDOW,
+    PREVIEW_CLIP_SECONDS_AFTER,
+    PREVIEW_CLIP_SECONDS_BEFORE,
     BIG_STEP_LABELS,
     EMOTION_ENABLED,
     EMOTION_MODEL_ID,
@@ -4862,6 +4864,8 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
             reason = run_all_web.show(
                 run, run_all_page_info(run, len(images)), images,
                 {"waiting": GUI_PROGRESS_RED, "background": GUI_BG},
+                lambda: run_all_review(run),
+                lambda rank, choice: save_review_choice(run, rank, choice),
             )
         if reason is None:
             run.close()
@@ -4871,6 +4875,94 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
             f"[window] Opened the classic window because {reason}.\n",
         ))
     return run_all_tk(run)
+
+
+def run_all_review(run: PipelineRun) -> dict | None:
+    """The ranked highlights of a finished run and the video they point into."""
+    rows = ranked_highlight_rows(run)
+    if rows is None:
+        return None
+    choices = load_review_choices(run)
+    highlights = []
+    for row in rows:
+        hours, minutes, seconds = (int(part) for part in row["Timestamp"].split(":")[:3])
+        highlights.append({
+            "rank": int(row["Rank"]), "score": row["Score"], "at": hours * 3600 + minutes * 60 + seconds,
+            "time": row["Timestamp"], "title": row["Title"], "reason": row["Reason"],
+            "category": row["Category"], "choice": choices.get(review_key(row), ""),
+        })
+    videos = [
+        path for path in sorted(run.target_folder.iterdir())
+        if path.suffix.casefold() in {".mp4", ".mkv", ".mov"}
+    ]
+    # The VOD itself first, in case another video was put in the folder.
+    videos.sort(key=lambda path: path.stem != run.base_name)
+    return {
+        "highlights": highlights, "video": videos[0] if videos else None,
+        "before": PREVIEW_CLIP_SECONDS_BEFORE, "after": PREVIEW_CLIP_SECONDS_AFTER,
+        "file": PICKED_EDL_NAME,
+    }
+
+
+def ranked_highlight_rows(run: PipelineRun) -> list[dict[str, str]] | None:
+    csv_path, _ = run_all_file_info(run.target_folder, run.base_name, "highlights_csv")
+    if csv_path is None:
+        return None
+    with csv_path.open(encoding="utf-8-sig", newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+# Keep/reject choices from the review. They are stored by time and title, not by
+# rank, so they survive a new ranking that finds the same moment again.
+PICKED_EDL_NAME = "picked_markers.edl"
+# The colors the review uses for its markers, by their DaVinci names.
+PICKED_EDL_COLORS = {"Emotion": "Pink", "Gameplay": "Blue", "Viral": "Yellow", "Audio": "Cyan"}
+
+
+def review_key(row: dict[str, str]) -> str:
+    return f"{row['Timestamp']} {row['Title']}"
+
+
+def review_choices_path(run: PipelineRun) -> Path:
+    return Path(step_subdir(run.target_folder, 5)) / "review_choices.json"
+
+
+def load_review_choices(run: PipelineRun) -> dict[str, str]:
+    try:
+        choices = json.loads(review_choices_path(run).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return choices if isinstance(choices, dict) else {}
+
+
+def save_review_choice(run: PipelineRun, rank: int, choice: str) -> int:
+    """Store "keep", "reject" or "" for one highlight and rewrite the DaVinci
+    file with only the kept ones. top*_markers.edl is left alone. Returns how
+    many are kept."""
+    import analyze_highlights_emotion
+
+    rows = ranked_highlight_rows(run) or []
+    choices = load_review_choices(run)
+    for row in rows:
+        if int(row["Rank"]) == rank:
+            choices.pop(review_key(row), None)
+            if choice in {"keep", "reject"}:
+                choices[review_key(row)] = choice
+    path = review_choices_path(run)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(choices, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temporary, path)
+
+    kept = [row for row in rows if choices.get(review_key(row)) == "keep"]
+    edl_path = run.target_folder / PICKED_EDL_NAME
+    if kept:
+        analyze_highlights_emotion.write_markers_edl(
+            edl_path, "PICKED_HIGHLIGHTS", kept,
+            lambda row: PICKED_EDL_COLORS.get(row["Category"], "Cream"),
+        )
+    else:
+        edl_path.unlink(missing_ok=True)
+    return len(kept)
 
 
 def run_all_page_info(run: PipelineRun, image_count: int) -> dict:

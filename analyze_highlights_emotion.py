@@ -2772,12 +2772,19 @@ def write_highlights_csv(stream_folder, final_highlights, top_n):
 
 def write_highlights_edl(stream_folder, final_highlights, top_n):
     edl_path = os.path.join(stream_folder, f"top{top_n}_markers.edl")  # VOD root: DaVinci hand-off file
+    write_markers_edl(
+        edl_path, f"TOP{top_n}_HIGHLIGHTS", final_highlights,
+        lambda h: score_to_resolve_color(h["Score"]),
+    )
+    return edl_path
 
+def write_markers_edl(edl_path, edl_title, highlights, color_of):
+    """One DaVinci Resolve marker per highlight. color_of(h) names its color."""
     with open(edl_path, "w", encoding="utf-8", newline="") as f:
-        f.write(f"TITLE: TOP{top_n}_HIGHLIGHTS\n")
+        f.write(f"TITLE: {edl_title}\n")
         f.write("FCM: NON-DROP FRAME\n\n")
 
-        for rank, h in enumerate(final_highlights, start=1):
+        for rank, h in enumerate(highlights, start=1):
             tc = h["Timestamp"]
             if tc.count(":") == 2:
                 tc = tc + ":00"
@@ -2790,7 +2797,7 @@ def write_highlights_edl(stream_folder, final_highlights, top_n):
             end_tc = f"{hh:02d}:{mm:02d}:{ss:02d}:{end_ff:02d}"
 
             title = h["Title"].replace("\n", " ")
-            color = score_to_resolve_color(h["Score"])
+            color = color_of(h)
             category = h.get("Category", "")
             category_tag = f"[{category}] " if category else ""
             marker_text = sanitize_marker_text(f"{category_tag}{title} (Score {h['Score']})")
@@ -2800,8 +2807,6 @@ def write_highlights_edl(stream_folder, final_highlights, top_n):
                 f"{tc} {end_tc} {tc} {end_tc}\n"
             )
             f.write(f" |C:ResolveColor{color} |M:{marker_text} |D:1\n\n")
-
-    return edl_path
 
 def write_run_info(stream_folder, final_highlights):
     """Snapshots the models/settings used and the accumulated pipeline

@@ -91,6 +91,56 @@ class RunAllWindowTest(unittest.TestCase):
         start.assert_not_called()
         self.assertIn("of a test", run.events.get_nowait()[1])
 
+    def test_review_reads_the_ranking_and_finds_the_vod(self):
+        run = self.make_run()
+        self.assertIsNone(organizer.run_all_review(run))
+        results = Path(organizer.step_subdir(self.folder, 5))
+        results.mkdir(parents=True, exist_ok=True)
+        organizer.write_text_crlf(
+            results / "top50_highlights.csv",
+            "Rank,Score,Timestamp,Title,Reason,Category\n"
+            '1,8,03:34:38,"Hello, chat",Why,Emotion\n2,7,00:00:05,Two,Because,Audio\n',
+        )
+        self.assertIsNone(organizer.run_all_review(run)["video"])
+        for name in ("a_clip.mp4", "vod.mp4"):
+            (self.folder / name).write_bytes(b"")
+        review = organizer.run_all_review(run)
+        self.assertEqual(review["video"].name, "vod.mp4")
+        first = review["highlights"][0]
+        self.assertEqual((first["rank"], first["at"], first["title"]), (1, 12878, "Hello, chat"))
+
+    def test_only_kept_highlights_reach_the_picked_davinci_file(self):
+        run = self.make_run()
+        results = Path(organizer.step_subdir(self.folder, 5))
+        results.mkdir(parents=True, exist_ok=True)
+        header = "Rank,Score,Timestamp,Title,Reason,Category\n"
+        ranking = results / "top50_highlights.csv"
+        ranking.write_text(
+            header + "1,8,00:01:00,One,,Emotion\n2,7,00:02:00,Two,,Audio\n3,6,00:03:00,Three,,Viral\n",
+            encoding="utf-8",
+        )
+        original = self.folder / "top50_markers.edl"
+        original.write_text("the full list", encoding="utf-8")
+        picked = self.folder / organizer.PICKED_EDL_NAME
+
+        organizer.save_review_choice(run, 1, "reject")
+        self.assertFalse(picked.exists())
+        organizer.save_review_choice(run, 3, "keep")
+        self.assertEqual(organizer.save_review_choice(run, 2, "keep"), 2)
+        text = picked.read_text(encoding="utf-8")
+        self.assertNotIn("One", text)
+        self.assertIn("|C:ResolveColorCyan |M:[Audio] Two (Score 7)", text)
+        self.assertIn("|C:ResolveColorYellow |M:[Viral] Three (Score 6)", text)
+        self.assertEqual(original.read_text(encoding="utf-8"), "the full list")
+
+        # A new ranking that finds the same moments again keeps the choices.
+        ranking.write_text(header + "1,9,00:03:00,Three,,Viral\n2,8,00:01:00,One,,Emotion\n", encoding="utf-8")
+        choices = [h["choice"] for h in organizer.run_all_review(run)["highlights"]]
+        self.assertEqual(choices, ["keep", "reject"])
+
+        self.assertEqual(organizer.save_review_choice(run, 1, ""), 0)
+        self.assertFalse(picked.exists())
+
     def test_missing_pywebview_is_reported(self):
         with mock.patch.dict(sys.modules, {"webview": None}):
             self.assertIn("pywebview", run_all_web.problem())
