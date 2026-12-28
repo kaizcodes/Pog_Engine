@@ -24,7 +24,7 @@ main{min-height:0;display:grid;gap:22px;grid-template-columns:minmax(0,1.12fr) m
 #step{padding:16px 8px 6px;overflow:auto}#step .detail{font-size:14px;letter-spacing:-.01em;margin-top:4px;white-space:pre-wrap;overflow-wrap:anywhere}
 .success{color:var(--done)}.failure{color:var(--fail)}.warning{color:var(--orange)}
 button:disabled{cursor:default;background:none;color:var(--k,var(--wait));border-color:var(--k,var(--wait))}
-#map{grid-column:1/3}#map svg{position:absolute;inset:0;width:100%;height:100%}
+#map{grid-column:1/3}#map svg,#glow{position:absolute;inset:0;width:100%;height:100%}
 #gallery{display:grid;place-items:center;overflow:hidden;font:400 clamp(60px,6.6vw,128px)/1 var(--bold)}
 #gallery small{display:block;font:16px/1.4 var(--reg);color:var(--orange);text-align:center;overflow-wrap:anywhere}
 #gallery img{cursor:pointer}#gallery img,#saver img{width:100%;height:100%;object-fit:contain}
@@ -35,14 +35,12 @@ dialog b{display:block;margin-bottom:10px;font:400 24px/1.2 var(--bold);letter-s
 #saverBtn{display:none}.normal #saverBtn{display:block}
 /* map */
 .wire{fill:none;stroke:var(--orange);stroke-width:1.5;vector-effect:non-scaling-stroke}
-[data-s=Done],[data-s=Skipped]{--c:var(--done)}[data-s=Running]{--c:var(--run)}[data-s=Failed]{--c:var(--fail)}[data-s=Stopped]{--c:var(--stop)}[data-s=Waiting]{--c:var(--wait)}
-.cell .body,.halo{fill:var(--c);transition:fill .35s}.cell .tab{fill:var(--orange)}
+[data-s=Done],[data-s=Skipped]{--c:var(--done)}[data-s=Running]{--c:var(--now,var(--run))}[data-s=Failed]{--c:var(--fail)}[data-s=Stopped]{--c:var(--stop)}[data-s=Waiting]{--c:var(--wait)}
+.cell .body{fill:var(--c);transition:fill .35s}.cell .tab{fill:var(--orange)}
 .cell{outline:none;cursor:default}.cell:hover .body,.cell:focus-visible .body{stroke:var(--white);stroke-width:2;vector-effect:non-scaling-stroke}
 .cell .cap{fill:var(--ink);font-family:var(--bold);text-anchor:middle;letter-spacing:0}
 .label{fill:var(--orange);font-family:var(--reg);font-size:var(--label,27px)}
-.halo[data-s=Waiting]{display:none}
-#glow{filter:blur(12px);will-change:opacity;animation:pulse 1.9s infinite alternate steps(16)}
-@keyframes pulse{from{opacity:.25}to{opacity:1}}
+[data-s=Running] .body{transition:none}
 /* opening: window by window, piece by piece, cell by cell */
 .in{animation:fade .45s both;animation-delay:calc(var(--d,0)*1ms)}
 @keyframes fade{from{opacity:0}to{opacity:1}}
@@ -77,9 +75,9 @@ const mini=(x,t,up)=>up?{body:[[x,t+100],[x+100,t],[x+100,t+SIDE],[x,t+100+SIDE]
 const rect=(x,y,w,h)=>[[x,y],[x+w,y],[x+w,y+h],[x,y+h]],pts=a=>a.map(p=>p.join()).join(" ");
 function buildMap(){ // everything is placed from the step data, so added steps make their own room
  const n=steps.length,rows=Math.max(...steps.map(s=>s.minis.length)),mid=TOP+SH/2,syncY=FIRST+(rows-1)*ROW+155+44,sm=syncY+27,finY=syncY+54+92;
- const px=i=>X0+i*P,spine=i=>px(i)+(i%2?113:73);let w="",c="",g="",d=1250;
+ const px=i=>X0+i*P,spine=i=>px(i)+(i%2?113:73);let w="",c="",d=1250;glows=[];
  const wire=p=>w+=`<path class="wire in" style="--d:${1000+w.length/40|0}" d="${p}"/>`;
- const cell=(k,body,extra,label)=>{c+=`<g class="cell in" style="--d:${d}" tabindex="0" role="img" data-k="${k}" aria-label="${esc(label)}"><polygon class="body" points="${pts(body)}"/>${extra}</g>`;g+=`<polygon class="halo" data-k="${k}" points="${pts(body)}"/>`;d+=45};
+ const cell=(k,body,extra,label)=>{c+=`<g class="cell in" style="--d:${d}" tabindex="0" role="img" data-k="${k}" aria-label="${esc(label)}"><polygon class="body" points="${pts(body)}"/>${extra}</g>`;glows.push([k,body]);d+=45};
  const cap=(x,y,t,s=46)=>`<text class="cap" x="${x}" y="${y}" font-size="${s}" dominant-baseline="central">${t}</text>`;
  steps.forEach((s,i)=>{const x=px(i),up=i%2==0,bus=x+230,r=RULES[Math.min(i,RULES.length-1)],last=i==n-1;
   if(!last)wire(`M${x+SW} ${mid}H${px(i+1)}`);
@@ -101,10 +99,42 @@ function buildMap(){ // everything is placed from the step data, so added steps 
  const fx=(spine(0)+spine(1))/2-SW/2+12,fw=spine(n-1)-fx;
  cell("finish",rect(fx,finY,fw,55),cap(fx+fw/2,finY+27.5,"POG ENGINE FINISH"),"Pog Engine finish");
  const W=px(n-1)+SW+X0,H=finY+55+34,vb=`viewBox="0 0 ${W} ${H}"`;
- $("#map").innerHTML=`<svg id="glow" ${vb} aria-hidden="true"><g class="in" style="--d:${d+200}">${g}</g></svg><svg ${vb}>${w}${c}</svg>`;
- $("#map").dataset.w=W;$("#map").dataset.h=H;fitLabels();
+ $("#map").innerHTML=`<canvas id="glow" class="in" style="--d:${d+200}"></canvas><svg ${vb}>${w}${c}</svg>`;
+ $("#map").dataset.w=W;$("#map").dataset.h=H;phase=0;fitLabels();
+ clearInterval(blinkTimer);blinkTimer=setInterval(()=>{phase=(phase+1)%16;blink()},120);
 }
-function fitLabels(){const m=$("#map"),s=Math.min(m.clientWidth/m.dataset.w,m.clientHeight/m.dataset.h);if(s>0)m.style.setProperty("--label",Math.min(34,Math.max(27,12/s))+"px")}
+// ---- the blink, copied from the classic window: 16 steps of 120 ms, one clock for every cell.
+// Working cells glide from Progress Green to Neon Green and back, quick up and slower down.
+// The glow is three blurred copies of the cell [blur in px, gamma, white]: hot rim, dense middle, wide bloom.
+const GLOW=[[3,.55,.45],[8,.38,.15],[18,.5,0]],PAD=44,DARK=[29,135,77],NEON=[0,255,126];
+const BLINK={work:[.3,.338,.424,.544,.68,.812,.919,.985,1,.962,.876,.756,.62,.488,.381,.315],
+ bad:[.35,.375,.445,.551,.675,.799,.905,.975,1,.975,.905,.799,.675,.551,.445,.375],
+ calm:[.8,.808,.829,.862,.9,.938,.971,.992,1,.992,.971,.938,.9,.862,.829,.808]};
+const KIND={Done:"calm",Skipped:"calm",Stopped:"calm",Running:"work",Failed:"bad"}; // Waiting (Progress Red) never glows
+const TINT={Done:"--done",Skipped:"--done",Stopped:"--stop",Failed:"--fail"},cssColor=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim().match(/[0-9a-f]{2}/gi).map(x=>parseInt(x,16));
+let glows=[],phase=0,blinkTimer=0;const sprites=new Map(); // each glow picture is made once and reused, so blinking stays cheap
+function once(key,make){if(!sprites.has(key))sprites.set(key,make());return sprites.get(key)}
+function glowSprite(shape,q,r,state,rgb){const name=shape.join(),m=Math.ceil(PAD*r),w=Math.ceil(Math.max(...shape.map(p=>p[0]))*q)+2*m,h=Math.ceil(Math.max(...shape.map(p=>p[1]))*q)+2*m;
+ return once(name+state+phase,()=>{
+  const soft=once(name,()=>GLOW.map(([px])=>{const g=new OffscreenCanvas(w,h).getContext("2d",{willReadFrequently:true});
+   g.shadowColor="#000";g.shadowBlur=2*px*r;g.shadowOffsetX=2*w;g.beginPath();shape.forEach(([x,y])=>g.lineTo(m+x*q-2*w,m+y*q));g.fill(); // only the shadow lands on the canvas
+   return g.getImageData(0,0,w,h).data})),f=BLINK[KIND[state]][phase];
+  const fade=GLOW.map(([,gamma])=>Float32Array.from({length:256},(_,a)=>(a/255)**gamma*f)),tint=GLOW.map(([,,white])=>rgb.map(c=>(c+(255-c)*white)/255));
+  const c=new OffscreenCanvas(w,h),g=c.getContext("2d"),img=g.createImageData(w,h),o=img.data;
+  for(let i=3;i<o.length;i+=4){let R=0,G=0,B=0,A=0;
+   for(let l=0;l<3;l++){const a=soft[l][i];if(!a)continue;const v=fade[l][a],n=1-v,k=a*v,t=tint[l]; // the color fades out before the glow does, which keeps it tight
+    R=t[0]*k+R*n;G=t[1]*k+G*n;B=t[2]*k+B*n;A=v+A*n}
+   if(A){o[i-3]=R/A;o[i-2]=G/A;o[i-1]=B/A;o[i]=A*255}}
+  g.putImageData(img,0,0);return c})}
+function blink(){const c=$("#glow"),svg=$("#map svg"),at=svg&&svg.getScreenCTM();if(!at||!c.width)return;
+ const t=(BLINK.work[phase]-.3)/.7,now=DARK.map((a,i)=>Math.round(a+(NEON[i]-a)*t)),r=devicePixelRatio,box=c.getBoundingClientRect(),g=c.getContext("2d"),q=at.a*r,m=Math.ceil(PAD*r);
+ document.querySelectorAll("#map .cell[data-s=Running]").forEach(e=>e.style.setProperty("--now",`rgb(${now})`));
+ g.clearRect(0,0,c.width,c.height);
+ for(const [k,body] of glows){const s=cells[k]&&cells[k].s;if(!KIND[s])continue;
+  const x=Math.min(...body.map(p=>p[0])),y=Math.min(...body.map(p=>p[1])),rgb=s=="Running"?now:once(s,()=>cssColor(TINT[s]));
+  g.drawImage(glowSprite(body.map(p=>[p[0]-x,p[1]-y]),q,r,s,rgb),Math.round((at.e+x*at.a-box.left)*r)-m,Math.round((at.f+y*at.a-box.top)*r)-m)}}
+function fitLabels(){const m=$("#map"),c=$("#glow"),s=Math.min(m.clientWidth/m.dataset.w,m.clientHeight/m.dataset.h);if(!(s>0))return;m.style.setProperty("--label",Math.min(34,Math.max(27,12/s))+"px");
+ c.width=c.clientWidth*devicePixelRatio;c.height=c.clientHeight*devicePixelRatio;sprites.clear();blink()}
 // ---- live updates from the run
 $("#log").onscroll=e=>{const b=e.target;follow=b.scrollHeight-b.scrollTop-b.clientHeight<40}; // scrolling up to read stops the auto-scroll
 new ResizeObserver(()=>{if(follow)$("#log").scrollTop=1e9}).observe($("#log"));
@@ -131,7 +161,7 @@ function showTip(e){tipFor=e;const k=e.dataset.k,[t,a,b]=k.split(":"),i=+a,now=c
  if(t=="st"){h="STEP";name=`ST-${i+1} - ${steps[i].name}`;text=steps[i].info}
  if(t=="sync"){h="SYNC";name=`SYNC:${i+1}-${i+2}`;text=`Lights up when Step ${i+1} has finished and Step ${i+2} is starting.`}
  if(t=="finish"){h="FINISH";name="POG ENGINE FINISH";text="Turns green when every step and every sync is finished."}
- tip.firstChild.textContent=h;const s=el("div",WORD[st]);s.style.color={Waiting:"var(--white)",Failed:"var(--fail)",Stopped:"var(--orange)"}[st]||"var(--done)";
+ tip.firstChild.textContent=h;const s=el("div",t=="sync"&&st!="Waiting"?"LIT":WORD[st]);s.style.color={Waiting:"var(--white)",Failed:"var(--fail)",Stopped:"var(--orange)"}[st]||"var(--done)";
  const nm=el("b",name);nm.style.color="var(--orange)";tip.lastChild.replaceChildren(nm,s,el("p",text));if(more){const p=el("p",more);p.style.color="var(--orange)";tip.lastChild.append(p)}
  const r=e.querySelector(".body").getBoundingClientRect(),w=tip.offsetWidth,hh=tip.offsetHeight;
  let x=r.right+34,y=r.top;if(x+w>innerWidth-10)x=r.left-w-14;tip.style.left=Math.max(10,x)+"px";tip.style.top=Math.max(16,Math.min(y,innerHeight-hh-10))+"px";tip.style.visibility="visible"}

@@ -60,7 +60,8 @@ class WebView:
             mini = (int(rest[0]), rest[1])
             return {"s": run.mini_state[mini], "d": run.mini_detail[mini]}
         if kind == "sync":
-            return {"s": "Waiting" if run.sync_state[int(rest[0])] == self.colors["waiting"] else "Done"}
+            state = run.sync_state[int(rest[0])]  # "Running", or a color
+            return {"s": state if state == "Running" else "Waiting" if state == self.colors["waiting"] else "Done"}
         return {"s": "Done" if run.finish_lit else "Waiting"}
 
     def all_cells(self) -> dict[str, dict[str, str]]:

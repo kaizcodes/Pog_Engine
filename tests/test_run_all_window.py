@@ -1,5 +1,6 @@
 """PipelineRun and the bridge to the HTML window, without opening a window."""
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -36,10 +37,21 @@ class RunAllWindowTest(unittest.TestCase):
         cells = run.view.take()["cells"]
         self.assertEqual(cells["st:0"]["s"], "Done")
         self.assertEqual(cells["mini:0:1c"]["s"], "Done")
-        self.assertEqual(cells["sync:0"]["s"], "Done")
+        self.assertEqual(cells["sync:0"]["s"], "Running")  # blinks along with step 2
         self.assertEqual(cells["mini:1:2a"]["s"], "Running")
         self.assertEqual(run.view.cell("finish")["s"], "Waiting")
         self.assertEqual(run.view.take(), {})
+        run.events.put(("status", (1, "Done")))
+        run.pump()
+        self.assertEqual(run.view.take()["cells"]["sync:0"]["s"], "Done")
+
+    def test_page_blinks_like_the_classic_window(self):
+        source = Path(organizer.__file__).read_text(encoding="utf-8")
+        page = run_all_web.PAGE.read_text(encoding="utf-8")
+        for name, key in (("RUNNING", "work"), ("FAILED", "bad"), ("DEFAULT", "calm")):
+            classic = re.search(rf"GLOW_PHASES_{name} = \(([^)]*)\)", source).group(1)
+            ours = re.search(rf"\b{key}:\[([^]]*)\]", page).group(1)
+            self.assertEqual([float(x) for x in ours.split(",")], [float(x) for x in classic.split(",")])
 
     def test_failure_reaches_the_window_and_the_exit_code(self):
         run = self.make_run()
