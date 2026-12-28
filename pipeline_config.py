@@ -280,6 +280,9 @@ AUTO_SLEEP_AFTER_PIPELINE = _env_bool("AUTO_SLEEP_AFTER_PIPELINE", False)
 # entirely (the PC stays awake and the GUI returns to its normal Done state).
 # Only used when AUTO_SLEEP_AFTER_PIPELINE is enabled; default 30 seconds.
 AUTO_SLEEP_DELAY_SECONDS = _env_int("AUTO_SLEEP_DELAY_SECONDS", 30)
+# The RunAll window: "html" (needs pywebview and WebView2, and falls back to the
+# classic one without them) or "classic" (tkinter).
+RUN_ALL_WINDOW = os.environ.get("RUN_ALL_WINDOW", "html")
 
 
 # --- Output size / selection ------------------------------------------------
@@ -554,6 +557,9 @@ EDITABLE_PARAMS = [
      "label": "OpenAI flex tier (API_FLEX)",
      "help": "Half price but slower; good for overnight runs. OpenAI only, and not for every model (gpt-6-luna supports it)."},
     # --- General pipeline behavior ---
+    {"key": "RUN_ALL_WINDOW", "env": "RUN_ALL_WINDOW", "kind": "choice", "choices": ["html", "classic"], "stage": "General",
+     "label": "Run All window",
+     "help": "html is the new window. classic is the older one; it uses less memory and no video memory. The classic window also opens by itself when the new one cannot."},
     {"key": "AUTO_SLEEP_AFTER_PIPELINE", "env": "AUTO_SLEEP_AFTER_PIPELINE", "kind": "bool", "stage": "General",
      "label": "Put PC to sleep after pipeline completes",
      "help": "When ON, the RunAll GUI puts this Windows PC to sleep after all five pipeline steps finish successfully. Moving the mouse or pressing any key during the countdown cancels the sleep. Default: OFF."},

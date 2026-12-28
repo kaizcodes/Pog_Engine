@@ -220,6 +220,11 @@ SIMPLE_PACKAGES = {
     "PIL": "Pillow",
 }
 
+# Nice to have: without it the Run All window opens in its classic version.
+OPTIONAL_PACKAGES = {
+    "webview": "pywebview",
+}
+
 # PyTorch CUDA wheel index tags, newest first - checked against the driver's
 # max supported CUDA version, so this list can just be extended over time as
 # PyTorch adds new tags without changing the logic around it.
@@ -1253,7 +1258,7 @@ def predownload_demucs_model(models_dir: Path, reporter: Reporter, download: boo
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 def ensure_simple_packages(reporter: Reporter) -> None:
-    for module_name, pip_name in SIMPLE_PACKAGES.items():
+    for module_name, pip_name in {**SIMPLE_PACKAGES, **OPTIONAL_PACKAGES}.items():
         reporter.status(pip_name, "Checking...")
         if is_importable(module_name):
             reporter.log(f"  [OK]     {pip_name} already installed - skipping.")
@@ -1638,6 +1643,14 @@ def _verify_python_packages(models_dir: Path, reporter: Reporter,
             reporter.log(f"  [MISSING] {pip_name} not installed (whisper large-v3 dep)")
             reporter.status(pip_name, "Missing")
             all_ok = False
+
+    for module_name, pip_name in OPTIONAL_PACKAGES.items():
+        if is_importable(module_name):
+            reporter.log(f"  [OK]     {pip_name} {installed_label}")
+            reporter.status(pip_name, "Already installed" if installed_label.startswith("already") else "OK")
+        else:
+            reporter.log(f"  [INFO]   {pip_name} not installed - Run All will use its classic window")
+            reporter.status(pip_name, "Optional")
     return all_ok
 
 
@@ -1932,7 +1945,7 @@ def run_gui(default_dir_str: str) -> int:
     add_row_widget("packages", "torch", "torch (PyTorch, GPU if available)")
     add_row_widget("packages", "demucs", "demucs (vocal isolation, single-track VODs)")
     add_row_widget("packages", "demucs model", "demucs separation model (~80MB)")
-    for pip_name in SIMPLE_PACKAGES.values():
+    for pip_name in (*SIMPLE_PACKAGES.values(), *OPTIONAL_PACKAGES.values()):
         add_row_widget("packages", pip_name, pip_name)
     add_row_widget("packages", "datasets[audio]", "datasets[audio] (whisper large-v3 dep)")
     add_row_widget("packages", "accelerate", "accelerate (whisper large-v3 dep)")

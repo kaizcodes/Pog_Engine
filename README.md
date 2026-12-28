@@ -188,8 +188,11 @@ Useful flags: `Update_PogEngine.bat --check-only` (just show versions),
 `--ref v2.0.1` (update to a specific release), `--yes` (skip the confirm
 prompt), `--force` (re-apply even when versions match).
 
-An older updater does not know about `llm_api.py`. If it is missing after
-you update, run `Update_PogEngine.bat --force` once.
+An older updater does not know about `llm_api.py` or the files of the new Run All
+window. If they are missing after you update, run `Update_PogEngine.bat --force`
+once, then **Install_PogEngine.bat** > **Start Setup** to add `pywebview`. Until
+then Run All opens its classic window. You can also pick the classic window in
+**ConfigurePogEngine.bat** (**Run All window**).
 
 ## Companion tools (COMING SOON): 
 These are scripts that I wrote to speed up your editing process, you can buy the full pack here:

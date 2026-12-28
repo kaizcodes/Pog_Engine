@@ -26,6 +26,7 @@ from pipeline_config import (
     STEP_FOLDER_NAMES,
     step_subdir,
     AUTO_SLEEP_DELAY_SECONDS,
+    RUN_ALL_WINDOW,
     BIG_STEP_LABELS,
     EMOTION_ENABLED,
     EMOTION_MODEL_ID,
@@ -2619,7 +2620,7 @@ class PipelineRun:
         self.close_run_log()
 
     def append_log(self, text: str, tag: str | None = None) -> None:
-        self.view.log(text, tag)
+        self.view.log(text, tag or _console_log_tag(text))
         self.write_run_log(text)
 
     def set_status_box(
@@ -4846,8 +4847,48 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
 
     Successful, skipped, failed, and stopped attempts are appended to
     ``View_Pipeline_Duration_History.csv`` beside this script. The duration viewer
-    displays averages from successful attempts."""
-    return run_all_tk(PipelineRun(target_folder, base_name))
+    displays averages from successful attempts.
+
+    Opens the HTML window, or the classic tkinter one when RUN_ALL_WINDOW says so
+    or this PC cannot show the HTML one."""
+    run = PipelineRun(target_folder, base_name)
+    if RUN_ALL_WINDOW == "html":
+        try:
+            import run_all_web
+        except ImportError:
+            reason = "run_all_web.py is missing. Run Update_PogEngine.bat --force to get it"
+        else:
+            images = gallery_image_paths()
+            reason = run_all_web.show(
+                run, run_all_page_info(run, len(images)), images,
+                {"waiting": GUI_PROGRESS_RED, "background": GUI_BG},
+            )
+        if reason is None:
+            run.close()
+            return run.exit_code
+        run.events.put((
+            "log",
+            f"[window] Opened the classic window because {reason}.\n",
+        ))
+    return run_all_tk(run)
+
+
+def run_all_page_info(run: PipelineRun, image_count: int) -> dict:
+    """What the HTML window shows that does not change during a run."""
+    steps = []
+    for index in range(len(run.steps)):
+        minis = [
+            {"key": code, "code": code.upper(), "name": name,
+             "text": mini_description(index, code, run.target_folder)}
+            for code, name in _mini_stages_for_step(index, run.target_folder)
+        ]
+        info = "\n".join(part for part in _step_model_details(index, run.target_folder) if part)
+        steps.append({"name": run._short_label(index).upper(), "info": info, "minis": minis})
+    return {
+        "title": f"POG ENGINE: {RUN_ALL_VERSION} - {run.route_name}",
+        "path": f"{run.base_name}  *  {run.target_folder}",
+        "steps": steps, "images": image_count, "folder": str(GALLERY_DIR),
+    }
 
 
 def move_related_files(video_file: Path, target_folder: Path) -> int:

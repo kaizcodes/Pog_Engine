@@ -1,0 +1,158 @@
+<!doctype html>
+<!-- The Run All window, drawn by run_all_web.py. Design by Kaiz. The bold font is Anton (SIL Open Font License),
+     used when Helvetica Compressed is not installed. -->
+<html lang="en"><head><meta charset="utf-8"><title>Run All / VOD Highlight Pipeline</title>
+<meta name="viewport" content="width=device-width">
+<style>
+@font-face{font-family:Anton;src:url("Anton-Regular.ttf")}
+:root{--done:#00ff7e;--run:#1d874d;--fail:#ff0000;--wait:#751313;--stop:#ff8b1b;--ink:#181818;--white:#f9f9f9;--bg:#181818;--orange:#ff8b1b;
+ --bold:"Helvetica Compressed","Helvetica-Compressed",Anton,Impact,sans-serif;--reg:Helvetica,Arial,sans-serif}
+*{box-sizing:border-box}
+body{margin:0;height:100vh;overflow:hidden;background:var(--bg);color:var(--white);font:18px/1.2 var(--reg);letter-spacing:-.03em;display:flex;flex-direction:column}
+#app{flex:1;min-height:0;padding:12px 12px 14px;display:grid;grid-template-rows:auto 1fr;gap:20px}
+header{display:flex;align-items:center;gap:14px}
+h1{margin:0;font:400 42px/1.05 var(--bold);letter-spacing:0;white-space:nowrap}
+.path{color:var(--orange);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.titles{flex:1;min-width:0}
+button{font:400 20px/1 var(--bold);letter-spacing:.02em;color:var(--orange);background:none;border:2px solid var(--orange);padding:10px 18px;cursor:pointer}
+button:hover,button:focus-visible,button[aria-pressed=true]{background:var(--orange);color:var(--ink);outline:none}
+main{min-height:0;display:grid;gap:22px;grid-template-columns:minmax(0,1.12fr) minmax(0,1fr)}
+.left{min-height:0;display:grid;gap:22px 14px;grid-template:148px minmax(0,1fr)/minmax(0,4fr) minmax(0,3fr)}
+.panel{position:relative;border:2px solid var(--white);min-width:0;min-height:0}
+.panel>h2{position:absolute;top:-.68em;left:20px;margin:0;padding:0 14px;background:var(--bg);color:var(--orange);font:400 18px/1.2 var(--reg);white-space:nowrap}
+#log{height:calc(100% - 12px);margin-top:12px;overflow:auto;padding:2px 8px 6px;font-size:14px;line-height:1.3;letter-spacing:-.01em;white-space:pre-wrap;scrollbar-width:thin;scrollbar-color:var(--orange) var(--bg)}
+#step{padding:16px 8px 6px;overflow:auto}#step .detail{font-size:14px;letter-spacing:-.01em;margin-top:4px;white-space:pre-wrap;overflow-wrap:anywhere}
+.success{color:var(--done)}.failure{color:var(--fail)}.warning{color:var(--orange)}
+button:disabled{cursor:default;background:none;color:var(--k,var(--wait));border-color:var(--k,var(--wait))}
+#map{grid-column:1/3}#map svg{position:absolute;inset:0;width:100%;height:100%}
+#gallery{display:grid;place-items:center;overflow:hidden;font:400 clamp(60px,6.6vw,128px)/1 var(--bold)}
+#gallery small{display:block;font:16px/1.4 var(--reg);color:var(--orange);text-align:center;overflow-wrap:anywhere}
+#gallery img{cursor:pointer}#gallery img,#saver img{width:100%;height:100%;object-fit:contain}
+dialog{max-width:560px;padding:20px;background:var(--bg);color:var(--white);border:2px solid var(--orange);white-space:pre-wrap}dialog::backdrop{background:#000a}
+dialog b{display:block;margin-bottom:10px;font:400 24px/1.2 var(--bold);letter-spacing:.01em;color:var(--orange)}dialog button{display:block;margin:18px 0 0 auto}
+.normal #gallery{display:none}.normal main{grid-template-columns:minmax(0,1fr)}
+.normal .left{grid-template-rows:112px minmax(0,1fr)}.normal #step{font-size:15px;padding-top:14px}.normal #step .detail{font-size:13px;margin-top:2px}.normal #app{gap:16px}
+#saverBtn{display:none}.normal #saverBtn{display:block}
+/* map */
+.wire{fill:none;stroke:var(--orange);stroke-width:1.5;vector-effect:non-scaling-stroke}
+[data-s=Done],[data-s=Skipped]{--c:var(--done)}[data-s=Running]{--c:var(--run)}[data-s=Failed]{--c:var(--fail)}[data-s=Stopped]{--c:var(--stop)}[data-s=Waiting]{--c:var(--wait)}
+.cell .body,.halo{fill:var(--c);transition:fill .35s}.cell .tab{fill:var(--orange)}
+.cell{outline:none;cursor:default}.cell:hover .body,.cell:focus-visible .body{stroke:var(--white);stroke-width:2;vector-effect:non-scaling-stroke}
+.cell .cap{fill:var(--ink);font-family:var(--bold);text-anchor:middle;letter-spacing:0}
+.label{fill:var(--orange);font-family:var(--reg);font-size:var(--label,27px)}
+.halo[data-s=Waiting]{display:none}
+#glow{filter:blur(12px);will-change:opacity;animation:pulse 1.9s infinite alternate steps(16)}
+@keyframes pulse{from{opacity:.25}to{opacity:1}}
+/* opening: window by window, piece by piece, cell by cell */
+.in{animation:fade .45s both;animation-delay:calc(var(--d,0)*1ms)}
+@keyframes fade{from{opacity:0}to{opacity:1}}
+#tip{position:fixed;z-index:5;width:400px;max-width:calc(100vw - 24px);padding:18px 14px 12px;background:var(--bg);pointer-events:none;visibility:hidden;font-size:16px;line-height:1.3;letter-spacing:-.01em}
+#tip b{display:block;font:400 21px/1.2 var(--bold);letter-spacing:.01em}#tip p{margin:8px 0 0}
+#saver{position:fixed;inset:0;z-index:9;background:#000;display:none;cursor:none}#saver.on{display:block}
+#saver svg{width:100%;height:100%;display:block}
+</style></head><body>
+<div id="app">
+ <header><div class="titles"><h1 class="in" id="title"></h1><div class="path in" id="path" style="--d:120"></div></div>
+  <button id="saverBtn">SCREEN SAVER MODE</button><button id="stop" class="in" style="--d:240">STOP RUN</button></header>
+ <main><div class="left">
+  <section class="panel in" style="--d:350"><h2 id="logTitle">LIVE CONSOLE: 0 LINES</h2><div id="log" tabindex="0" aria-label="Live console"></div></section>
+  <section class="panel in" style="--d:600"><h2 id="stepTitle">STANDBY</h2><div id="step" aria-live="polite"></div></section>
+  <section class="panel in" id="map" style="--d:850"></section>
+ </div><section class="panel in" id="gallery" style="--d:1100"></section></main>
+</div>
+<div id="tip" class="panel" role="tooltip"><h2></h2><div></div></div>
+<div id="saver"></div>
+<dialog id="warn"><b></b><div></div><button>OK</button></dialog>
+<script>
+"use strict";
+const $=s=>document.querySelector(s);
+// How each step's wires leave it, from the owner's drawing. New steps use the last rule.
+const RULES=[{out:"all"},{out:"all",bend:1,feed:1},{out:"last",bend:1},{out:"last"}];
+let steps=[],cells={},images=0,follow=true,running=true,lines=0,slide=0,saverTimer=0;
+const esc=t=>t.replace(/[&<>"]/g,c=>`&#${c.charCodeAt()};`);
+// ---- SVG map. Units come from the owner's Progress_window_detailed drawing; the cell shape is traced from his mini cell files.
+const P=288,SW=192,SH=55,TOP=44,X0=40,CELL=100,SIDE=55,ROW=92,FIRST=118;
+const mini=(x,t,up)=>up?{body:[[x,t+100],[x+100,t],[x+100,t+SIDE],[x,t+100+SIDE]],tab:[[x,t+100],[x+27.5,t+72.5],[x+27.5,t+87.5],[x,t+115]]}
+ :{body:[[x,t],[x+100,t+100],[x+100,t+100+SIDE],[x,t+SIDE]],tab:[[x,t],[x+27.5,t+27.5],[x+27.5,t+42.5],[x,t+15]]};
+const rect=(x,y,w,h)=>[[x,y],[x+w,y],[x+w,y+h],[x,y+h]],pts=a=>a.map(p=>p.join()).join(" ");
+function buildMap(){ // everything is placed from the step data, so added steps make their own room
+ const n=steps.length,rows=Math.max(...steps.map(s=>s.minis.length)),mid=TOP+SH/2,syncY=FIRST+(rows-1)*ROW+155+44,sm=syncY+27,finY=syncY+54+92;
+ const px=i=>X0+i*P,spine=i=>px(i)+(i%2?113:73);let w="",c="",g="",d=1250;
+ const wire=p=>w+=`<path class="wire in" style="--d:${1000+w.length/40|0}" d="${p}"/>`;
+ const cell=(k,body,extra,label)=>{c+=`<g class="cell in" style="--d:${d}" tabindex="0" role="img" data-k="${k}" aria-label="${esc(label)}"><polygon class="body" points="${pts(body)}"/>${extra}</g>`;g+=`<polygon class="halo" data-k="${k}" points="${pts(body)}"/>`;d+=45};
+ const cap=(x,y,t,s=46)=>`<text class="cap" x="${x}" y="${y}" font-size="${s}" dominant-baseline="central">${t}</text>`;
+ steps.forEach((s,i)=>{const x=px(i),up=i%2==0,bus=x+230,r=RULES[Math.min(i,RULES.length-1)],last=i==n-1;
+  if(!last)wire(`M${x+SW} ${mid}H${px(i+1)}`);
+  wire(`M${spine(i)} ${TOP+SH}V${sm}`);
+  cell(`st:${i}`,rect(x,TOP,SW,SH),cap(x+SW/2,mid,`ST-${i+1}`),`Step ${i+1}`);
+  let low=0;
+  s.minis.forEach((m,k)=>{const t=FIRST+k*ROW,cx=x+40,q=mini(cx,t,up),rt=up?t:t+100,wy=rt+29;
+   cell(`mini:${i}:${m.key}`,q.body,`<polygon class="tab" points="${pts(q.tab)}"/><text class="label" x="${cx+103}" y="${rt+23}">${esc(m.code)}</text>`,`${m.code} ${m.name}`);
+   if(!last&&r.out=="all"){wire(`M${cx+100} ${wy}H${bus}`);low=Math.max(low,wy)}
+   if(!last&&r.out=="last"&&k==s.minis.length-1)wire(`M${cx+100} ${wy}H${bus-28}L${bus} ${wy-28}V${r.bend?mid+28:mid}`+(r.bend?`L${bus+28} ${mid}`:""));
+   if(i&&RULES[Math.min(i-1,RULES.length-1)].feed){const b=px(i-1)+230,y=t+147;wire(`M${b} ${y}H${cx-26}L${cx} ${y-26}`)}
+  });
+  if(!last&&r.out=="all"){if(r.feed)low=Math.max(low,FIRST+(steps[i+1].minis.length-1)*ROW+147);wire(`M${bus} ${low}V${r.bend?mid+28:mid}`+(r.bend?`L${bus+28} ${mid}`:""))}
+ });
+ wire(`M${spine(0)} ${sm}H${spine(n-1)}`);
+ for(let j=0;j<n-1;j++){const cx=(spine(j)+spine(j+1))/2,dir=Math.sign((n-2)/2-j)*44;
+  wire(`M${cx} ${syncY+54}L${cx+dir} ${syncY+54+44}V${finY}`);
+  cell(`sync:${j}`,rect(cx-SW/2,syncY,SW,54),cap(cx,sm,`SYNC:${j+1}-${j+2}`,38),`Sync ${j+1} to ${j+2}`)}
+ const fx=(spine(0)+spine(1))/2-SW/2+12,fw=spine(n-1)-fx;
+ cell("finish",rect(fx,finY,fw,55),cap(fx+fw/2,finY+27.5,"POG ENGINE FINISH"),"Pog Engine finish");
+ const W=px(n-1)+SW+X0,H=finY+55+34,vb=`viewBox="0 0 ${W} ${H}"`;
+ $("#map").innerHTML=`<svg id="glow" ${vb} aria-hidden="true"><g class="in" style="--d:${d+200}">${g}</g></svg><svg ${vb}>${w}${c}</svg>`;
+ $("#map").dataset.w=W;$("#map").dataset.h=H;fitLabels();
+}
+function fitLabels(){const m=$("#map"),s=Math.min(m.clientWidth/m.dataset.w,m.clientHeight/m.dataset.h);if(s>0)m.style.setProperty("--label",Math.min(34,Math.max(27,12/s))+"px")}
+// ---- live updates from the run
+$("#log").onscroll=e=>{const b=e.target;follow=b.scrollHeight-b.scrollTop-b.clientHeight<40}; // scrolling up to read stops the auto-scroll
+new ResizeObserver(()=>{if(follow)$("#log").scrollTop=1e9}).observe($("#log"));
+function el(tag,text,cls){const e=document.createElement(tag);e.textContent=text;if(cls)e.className=cls;return e}
+function paint(changes){Object.assign(cells,changes);for(const k in changes)document.querySelectorAll(`[data-k="${k}"]`).forEach(e=>e.dataset.s=changes[k].s);
+ if(tipFor&&changes[tipFor.dataset.k])showTip(tipFor)}
+const KEEP=2000; // console rows kept on screen; the full log is on disk
+function addLog(items){const box=$("#log"),f=document.createDocumentFragment();
+ for(const [t] of items)lines+=t.split("\n").length-1||1;
+ for(const [t,tag] of items.slice(-KEEP))f.append(el("div",t.replace(/\n$/,""),tag));
+ box.append(f);for(let n=box.childElementCount-KEEP;n>0;n--)box.firstChild.remove();
+ if(follow)box.scrollTop=1e9;$("#logTitle").textContent=`LIVE CONSOLE: ${lines.toLocaleString("en")} LINES`}
+function setBox(b){$("#stepTitle").textContent=b.title;const w=el("div",b.word);w.style.color=b.color;
+ const out=[el("div",b.code),el("div",b.name),w,el("div",b.github?"Please check the log and raise an issue on GitHub":""),el("div",b.detail,"detail")];
+ $("#step").replaceChildren(...out.filter(e=>e.textContent));if(b.mode!="live"){running=false;closeSaver();size()}}
+function update(u){
+ if(u.cells)paint(u.cells);if(u.log)addLog(u.log);if(u.box)setBox(u.box);
+ if(u.stop){const b=$("#stop");b.disabled=true;b.textContent=u.stop.text;b.style.setProperty("--k",u.stop.color)}
+ if(u.warn){closeSaver();$("#warn b").textContent=u.warn[0];$("#warn div").textContent=u.warn[1];if(!$("#warn").open)$("#warn").showModal()}}
+// ---- hover window
+const tip=$("#tip"),WORD={Waiting:"WAITING",Running:"WORKING",Done:"FINISHED",Skipped:"FINISHED EARLIER",Failed:"FAILED",Stopped:"STOPPED"};let tipFor=null;
+function showTip(e){tipFor=e;const k=e.dataset.k,[t,a,b]=k.split(":"),i=+a,now=cells[k],st=now.s;let h,name,text,more="";
+ if(t=="mini"){const m=steps[i].minis.find(m=>m.key==b);h="MINI STEP";name=`${m.code} - ${m.name.toUpperCase()}`;text=m.text;more=now.d||""}
+ if(t=="st"){h="STEP";name=`ST-${i+1} - ${steps[i].name}`;text=steps[i].info}
+ if(t=="sync"){h="SYNC";name=`SYNC:${i+1}-${i+2}`;text=`Lights up when Step ${i+1} has finished and Step ${i+2} is starting.`}
+ if(t=="finish"){h="FINISH";name="POG ENGINE FINISH";text="Turns green when every step and every sync is finished."}
+ tip.firstChild.textContent=h;const s=el("div",WORD[st]);s.style.color={Waiting:"var(--white)",Failed:"var(--fail)",Stopped:"var(--orange)"}[st]||"var(--done)";
+ const nm=el("b",name);nm.style.color="var(--orange)";tip.lastChild.replaceChildren(nm,s,el("p",text));if(more){const p=el("p",more);p.style.color="var(--orange)";tip.lastChild.append(p)}
+ const r=e.querySelector(".body").getBoundingClientRect(),w=tip.offsetWidth,hh=tip.offsetHeight;
+ let x=r.right+34,y=r.top;if(x+w>innerWidth-10)x=r.left-w-14;tip.style.left=Math.max(10,x)+"px";tip.style.top=Math.max(16,Math.min(y,innerHeight-hh-10))+"px";tip.style.visibility="visible"}
+const hideTip=()=>{tipFor=null;tip.style.visibility="hidden"},hit=e=>e.target.closest&&e.target.closest(".cell");
+$("#map").addEventListener("pointerover",e=>{const c=hit(e);c?showTip(c):hideTip()});$("#map").addEventListener("pointerleave",hideTip);
+$("#map").addEventListener("focusin",e=>{const c=hit(e);if(c&&c.matches(":focus-visible"))showTip(c)});$("#map").addEventListener("focusout",hideTip);
+// ---- normal window, gallery and screen saver
+function size(){const full=innerWidth>=screen.availWidth-4&&innerHeight>=screen.availHeight-80,n=!full||innerWidth<1400;document.body.classList.toggle("normal",n);$("#saverBtn").disabled=!images||!running;fitLabels();if(images&&!n&&!$("#gallery img"))drawGallery()}
+addEventListener("resize",size);new ResizeObserver(fitLabels).observe($("#map"));
+const api=()=>window.pywebview.api,loadImage=async n=>{const i=new Image;i.src=await api().image(n);i.alt="Gallery image";return i};
+async function drawSlide(){const i=await loadImage(slide);if($("#saver").classList.contains("on"))$("#saver").replaceChildren(i)}
+function openSaver(){if(!images||!running)return;$("#saver").classList.add("on");api().fullscreen(true);drawSlide();saverTimer=setInterval(()=>{slide=(slide+1)%images;drawSlide()},8000)}
+function closeSaver(){if(!$("#saver").classList.contains("on"))return;clearInterval(saverTimer);$("#saver").classList.remove("on");$("#saver").replaceChildren();api().fullscreen(false)}
+async function drawGallery(){if(images&&!document.body.classList.contains("normal")){const i=await loadImage(slide);i.title="Screen saver mode";i.onclick=openSaver;$("#gallery").replaceChildren(i)}}
+$("#saverBtn").onclick=openSaver;$("#saver").onclick=closeSaver;$("#warn button").onclick=()=>$("#warn").close();
+addEventListener("keydown",e=>{if(e.key=="Escape"){closeSaver();hideTip()}});
+$("#stop").onclick=()=>{$("#stop").disabled=true;api().stop()};
+async function start(){
+ const info=await api().ready();steps=info.steps;images=info.images;$("#title").textContent=info.title;$("#path").textContent=info.path;
+ const g=el("div","IMAGE GALLERY");if(!images)g.append(el("small",`No images found in ${info.folder}`));$("#gallery").replaceChildren(g);
+ buildMap();paint({...info.cells,...cells});size();
+ if(images){drawGallery();setInterval(()=>{if(images>1&&!$("#saver").classList.contains("on")){slide=(slide+1)%images;drawGallery()}},8000)}}
+window.pywebview?start():addEventListener("pywebviewready",start);
+</script></body></html>
