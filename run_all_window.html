@@ -219,7 +219,30 @@ async function showReview(){
  len=Math.max(...rv.highlights.map(h=>h.at))*1.02+rv.after;view=[0,len];document.body.classList.add("reviewed");reviewTitle();
  if(rv.video)vid.src=rv.video;else $("#vidNote").textContent="No video found in the VOD folder.";
  drawList();drawTimeline();size()}
-vid.onloadedmetadata=()=>{len=vid.duration;setView(0,len)};
+// WebView2 plays one audio track per element. Keep the game on the video
+// and let a second reader play only the original mic, on the video's clock.
+let mic=null;
+vid.onloadedmetadata=()=>{
+ len=vid.duration;setView(0,len);
+ if(!vid.audioTracks?.[1])return;
+ vid.audioTracks[0].enabled=true;
+ mic=new Audio();
+ mic.preload="metadata";
+ mic.volume=vid.volume;
+ mic.onloadedmetadata=()=>{
+  mic.audioTracks[1].enabled=true;
+  playMic()};
+ mic.src=vid.src};
+function playMic(){
+ if(!mic?.audioTracks[1]?.enabled||vid.paused||vid.seeking||vid.readyState<3)return;
+ mic.currentTime=vid.currentTime;
+ mic.play().catch(e=>{if(e.name!="AbortError")$("#vidNote").textContent="Could not play the microphone track."})}
+vid.addEventListener("playing",playMic);
+for(const e of ["seeking","waiting","pause","ended","error"])vid.addEventListener(e,()=>mic?.pause());
+vid.addEventListener("volumechange",()=>{if(mic)mic.volume=vid.volume});
+vid.addEventListener("timeupdate",()=>{
+ if(mic&&!mic.paused&&!mic.seeking&&!vid.seeking&&mic.readyState>=3&&Math.abs(mic.currentTime-vid.currentTime)>.1)
+  mic.currentTime=vid.currentTime});
 vid.onerror=()=>$("#vidNote").textContent="This window cannot play this video format. The markers and the list still show where each highlight is.";
 const ICON={keep:"M2 9l4 4 8-10",reject:"M3 3l10 10M13 3L3 13"};
 function drawList(){$("#list").replaceChildren(...shown().map(h=>{const li=el("li",""),b=el("button","","row"),p=el("div","","pick");li.style.setProperty("--k",colorOf(h.category));li.dataset.r=h.rank;

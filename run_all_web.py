@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import json
 import mimetypes
+import os
 import threading
 from pathlib import Path
 from urllib.parse import quote
@@ -225,12 +226,22 @@ def show(run, page_info: dict, images: list[Path], colors: dict[str, str],
             window.destroy()
 
     threading.Thread(target=give_up_if_blank, daemon=True).start()
+    # WebView2 hides HTMLMediaElement.audioTracks by default. Review needs
+    # it to select the original OBS mic stream without rendering a second VOD.
+    args_key = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
+    previous_args = os.environ.get(args_key)
+    os.environ[args_key] = f"{previous_args or ''} --enable-blink-features=AudioVideoTracks".strip()
     try:
         webview.start()
     except Exception as exc:
         if api._started.is_set():
             raise
         return f"the window could not open ({exc})"
+    finally:
+        if previous_args is None:
+            os.environ.pop(args_key, None)
+        else:
+            os.environ[args_key] = previous_args
     if not api._started.is_set():
         return "the page did not load"
     return None
