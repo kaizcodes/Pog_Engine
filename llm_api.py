@@ -281,8 +281,10 @@ def _build_body(base_url, model, messages, max_tokens, effort="none", shared=Non
         return body
     else:
         body["max_tokens"] = limit
-        if reasoning:
-            body["reasoning_effort"] = effort
+        # Always sent, also for "none": without it a reasoning model on a
+        # generic host keeps thinking by default and spends max_tokens before
+        # it writes any answer (empty content with finish_reason "length").
+        body["reasoning_effort"] = effort
     if not reasoning:
         body["temperature"] = 0
     if host in (_OPENAI_HOST, _OPENROUTER_HOST) and _has_cache_controls(model):

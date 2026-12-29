@@ -14,6 +14,13 @@ import requests
 import subprocess
 from pathlib import Path
 
+# AMD GPUs only (NVIDIA ignores it). By default MIOpen times several kernels on
+# first use, and on Windows a fast one can measure as 0 ms: "Error
+# [EvaluateInvokers] ... Invalid elapsed time". FAST skips that race. Demucs, one
+# 10-minute part on an RX 9070: first run 34 s instead of 62-80 s, later runs the
+# same 32 s. Set here because it must be in place before torch loads.
+os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
+
 
 def _env_int(name, default):
     return int(os.environ.get(name, default))
@@ -273,15 +280,24 @@ AUTO_SLEEP_AFTER_PIPELINE = _env_bool("AUTO_SLEEP_AFTER_PIPELINE", False)
 # entirely (the PC stays awake and the GUI returns to its normal Done state).
 # Only used when AUTO_SLEEP_AFTER_PIPELINE is enabled; default 30 seconds.
 AUTO_SLEEP_DELAY_SECONDS = _env_int("AUTO_SLEEP_DELAY_SECONDS", 30)
+# The RunAll window: "html" (needs pywebview and WebView2, and falls back to the
+# classic one without them) or "classic" (tkinter).
+RUN_ALL_WINDOW = os.environ.get("RUN_ALL_WINDOW", "html")
 
 
 # --- Output size / selection ------------------------------------------------
 TOP_N = _env_int("HIGHLIGHT_TOP_N", 50)
-JUDGE_POOL_SIZE = _env_int("HIGHLIGHT_JUDGE_POOL_SIZE", 100)
+# 320 holds about every candidate of a 4-hour VOD, so the judge decides instead
+# of the pre-judge score. Calls per run at batch 10 / 20 and 3 rounds: about 32
+# verify + 48 judge. Lower both pool sizes if a provider rate-limits.
+JUDGE_POOL_SIZE = _env_int("HIGHLIGHT_JUDGE_POOL_SIZE", 320)
 # Trimmed to this size before verification, not after - only JUDGE_POOL_SIZE
 # ever reach judging, so verifying much more than that wastes LLM calls on
 # candidates that were never going to make the cut.
-VERIFY_POOL_SIZE = _env_int("HIGHLIGHT_VERIFY_POOL_SIZE", int(JUDGE_POOL_SIZE * 1.5))
+VERIFY_POOL_SIZE = _env_int("HIGHLIGHT_VERIFY_POOL_SIZE", JUDGE_POOL_SIZE)
+# Final picks closer together than this are the same moment: only the best
+# ranked stays, and the next rank takes the free place.
+DEDUP_WINDOW_SECONDS = _env_int("HIGHLIGHT_DEDUP_WINDOW_SECONDS", 30)
 VERIFY_BATCH_SIZE = _env_int("HIGHLIGHT_VERIFY_BATCH_SIZE", 10)
 # A batch that fails to parse keeps its candidates unverified rather than
 # dropping them (see verify_candidates()) - fine for one flaky batch, but if
@@ -294,6 +310,11 @@ VERIFY_MIN_COVERAGE_RATIO = _env_float("HIGHLIGHT_VERIFY_MIN_COVERAGE_RATIO", 0.
 # reaches the actual PASS/FAIL lines if /no_think isn't fully suppressed.
 VERIFY_NUM_PREDICT = _env_int("HIGHLIGHT_VERIFY_NUM_PREDICT", 1500)
 JUDGE_BATCH_SIZE = _env_int("HIGHLIGHT_JUDGE_BATCH_SIZE", 20)
+# How often every candidate is judged, each time in a new group of
+# JUDGE_BATCH_SIZE. Calls = rounds x pool / batch: 3 x 100 / 20 = 15. In a
+# simulated pool with a noisy judge, 1 / 2 / 3 / 5 rounds put 83 / 88 / 90 /
+# 92% of the true top 50 in the top 50.
+JUDGE_ROUNDS = _env_int("HIGHLIGHT_JUDGE_ROUNDS", 3)
 
 # --- Anti-hallucination ------------------------------------------------------
 # Max seconds between a candidate's claimed timestamp and the nearest one
@@ -336,19 +357,11 @@ EMOTION_MODEL_ID = "firdhokk/speech-emotion-recognition-with-openai-whisper-larg
 EMOTION_SCORES_CSV = "emotion_scores.csv"
 EMOTION_WINDOW_SECONDS = 10
 EMOTION_MODEL_INPUT_SECONDS = 30
-EMOTION_CONFIDENCE_FLOOR = 0.55
 EMOTION_MAX_CANDIDATES = _env_int("EMOTION_MAX_CANDIDATES", 250)
 EMOTION_BATCH_SIZE = max(1, _env_int("EMOTION_BATCH_SIZE", 4))
 EMOTION_USE_FP16 = _env_bool("EMOTION_USE_FP16", True)
-EMOTION_ENABLED = os.environ.get("DISABLE_EMOTION_SCORING", "").lower() not in {"1", "true", "yes"}
-EMOTION_BOOSTS = {
-    "angry": 1.5,
-    "happy": 1.25,
-    "surprised": 1.5,
-    "fearful": 1.0,
-    "sad": 0.5,
-    "disgust": 0.5,
-}
+# Off by default: its labels only go to the CSV and never change a score.
+EMOTION_ENABLED = False
 
 # --- Hype phrase signal -------------------------------------------------------
 # Enter one phrase per line in the configurator. Matching is case-insensitive
@@ -542,6 +555,9 @@ EDITABLE_PARAMS = [
      "label": "OpenAI flex tier (API_FLEX)",
      "help": "Half price but slower; good for overnight runs. OpenAI only, and not for every model (gpt-6-luna supports it)."},
     # --- General pipeline behavior ---
+    {"key": "RUN_ALL_WINDOW", "env": "RUN_ALL_WINDOW", "kind": "choice", "choices": ["html", "classic"], "stage": "General",
+     "label": "Run All window",
+     "help": "html is the new window. classic is the older one; it uses less memory and no video memory. The classic window also opens by itself when the new one cannot."},
     {"key": "AUTO_SLEEP_AFTER_PIPELINE", "env": "AUTO_SLEEP_AFTER_PIPELINE", "kind": "bool", "stage": "General",
      "label": "Put PC to sleep after pipeline completes",
      "help": "When ON, the RunAll GUI puts this Windows PC to sleep after all five pipeline steps finish successfully. Moving the mouse or pressing any key during the countdown cancels the sleep. Default: OFF."},
@@ -610,7 +626,10 @@ EDITABLE_PARAMS = [
      "help": "Only this many top-scored candidates reach the judge. Larger = more judging calls."},
     {"key": "VERIFY_POOL_SIZE", "env": "HIGHLIGHT_VERIFY_POOL_SIZE", "kind": "int",   "stage": "Selection",
      "label": "Verify pool size (VERIFY_POOL_SIZE)",
-     "help": "Candidates trimmed to this before verification. Defaults to 1.5x the judge pool."},
+     "help": "Candidates trimmed to this before verification. Defaults to the judge pool size."},
+    {"key": "DEDUP_WINDOW_SECONDS", "env": "HIGHLIGHT_DEDUP_WINDOW_SECONDS", "kind": "int", "stage": "Selection",
+     "label": "Same-moment window seconds (DEDUP_WINDOW_SECONDS)",
+     "help": "Final picks this close together count as one moment; only the best ranked stays."},
     {"key": "VERIFY_BATCH_SIZE","env": "HIGHLIGHT_VERIFY_BATCH_SIZE","kind": "int",   "stage": "Selection",
      "label": "Verify batch size (VERIFY_BATCH_SIZE)",
      "help": "Candidates per verify LLM call."},
@@ -620,6 +639,9 @@ EDITABLE_PARAMS = [
     {"key": "JUDGE_BATCH_SIZE", "env": "HIGHLIGHT_JUDGE_BATCH_SIZE", "kind": "int",   "stage": "Selection",
      "label": "Judge batch size (JUDGE_BATCH_SIZE)",
      "help": "Candidates per judge LLM call. The judge ranks them comparatively within the batch."},
+    {"key": "JUDGE_ROUNDS", "env": "HIGHLIGHT_JUDGE_ROUNDS", "kind": "int",   "stage": "Selection",
+     "label": "Judge rounds (JUDGE_ROUNDS)",
+     "help": "How many times every candidate is judged, in a new group each time. More rounds rank more reliably and take longer; 1 is fastest."},
     {"key": "TIMESTAMP_TOLERANCE_SECONDS","env":"HIGHLIGHT_TIMESTAMP_TOLERANCE_SECONDS","kind":"int","stage":"Selection",
      "label": "Anti-hallucination timestamp tolerance (seconds)",
      "help": "Max seconds between a candidate's claimed timestamp and the nearest real transcript timestamp; beyond this it's dropped as hallucinated."},
@@ -650,7 +672,7 @@ EDITABLE_PARAMS = [
      "help": "Candidates per emotion model forward pass."},
     {"key": "EMOTION_ENABLED",  "env": "DISABLE_EMOTION_SCORING",   "kind": "bool",  "stage": "Emotion",
      "label": "Enable speech-emotion scoring (EMOTION_ENABLED)",
-     "help": "When ON, boosts candidates with angry/happy/surprised speech. The env var is inverted (DISABLE_EMOTION_SCORING)."},
+     "help": "When ON, adds speech-emotion labels to the highlights CSV. They do not change any score."},
     # --- Audio scan ---
     {"key": "AUDIO_SCAN_ENABLED","env":"AUDIO_SCAN_ENABLED","kind":"bool","stage":"Audio scan",
      "label": "Enable model-free audio scan (AUDIO_SCAN_ENABLED)",

@@ -37,6 +37,8 @@ import contextlib
 import bisect
 import difflib
 import io
+import math
+import random
 import argparse
 import importlib
 from datetime import datetime
@@ -50,11 +52,11 @@ from pipeline_config import (
     OLLAMA_RETRIES, OLLAMA_RETRY_BACKOFF_SECONDS,
     model_memory_fit,
     TOP_N, JUDGE_POOL_SIZE, VERIFY_POOL_SIZE, VERIFY_BATCH_SIZE, VERIFY_MIN_COVERAGE_RATIO,
-    VERIFY_NUM_PREDICT, JUDGE_BATCH_SIZE,
+    VERIFY_NUM_PREDICT, JUDGE_BATCH_SIZE, JUDGE_ROUNDS,
     TIMESTAMP_TOLERANCE_SECONDS,
     EMOTION_MODEL_ID, EMOTION_SCORES_CSV, EMOTION_WINDOW_SECONDS,
-    EMOTION_MODEL_INPUT_SECONDS, EMOTION_CONFIDENCE_FLOOR, EMOTION_MAX_CANDIDATES,
-    EMOTION_BATCH_SIZE, EMOTION_USE_FP16, EMOTION_ENABLED, EMOTION_BOOSTS,
+    EMOTION_MODEL_INPUT_SECONDS, EMOTION_MAX_CANDIDATES,
+    EMOTION_BATCH_SIZE, EMOTION_USE_FP16, EMOTION_ENABLED, DEDUP_WINDOW_SECONDS,
     HYPE_PHRASES_ENABLED, HYPE_PHRASE_WINDOW_SECONDS, HYPE_PHRASE_BOOST,
     HYPE_PHRASE_MIN_MATCHES, HYPE_PHRASES,
     AUDIO_SCAN_ENABLED, AUDIO_SCAN_HOP_SECONDS,
@@ -1062,7 +1064,7 @@ def export_preview_clips(stream_folder, highlights, before_seconds, after_second
         ]
 
         try:
-            subprocess.run(cmd, check=True, capture_output=True, text=True)
+            subprocess.run(cmd, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
             exported += 1
         except FileNotFoundError:
             print("[preview] ffmpeg not found on PATH; skipping preview clip export.")
@@ -1115,19 +1117,6 @@ def unload_all_ollama_models(label="pipeline"):
     if not _judge_uses_api():
         unload_ollama_model(JUDGE_MODEL, label)
 
-def emotion_boost(label, confidence):
-    label = (label or "").strip().lower()
-    try:
-        confidence = float(confidence)
-    except Exception:
-        confidence = 0.0
-    if confidence < EMOTION_CONFIDENCE_FLOOR:
-        return 0.0
-    boost = EMOTION_BOOSTS.get(label, 0.0)
-    if boost and confidence >= 0.80:
-        boost += 0.5
-    return min(boost, 2.0)
-
 def add_score_boost(highlight, boost):
     if boost <= 0:
         return False
@@ -1149,15 +1138,15 @@ def load_existing_emotion_scores(csv_path):
 
 def classify_candidate_emotions(stream_folder, highlights):
     """Classify audio around candidate timestamps and write emotion_scores.csv."""
+    if not EMOTION_ENABLED:
+        print("Emotion scoring is turned off (EMOTION_ENABLED).")
+        return {}
+
     csv_path = os.path.join(step_subdir(stream_folder, 5), EMOTION_SCORES_CSV)
     existing = load_existing_emotion_scores(csv_path)
     if existing:
         print(f"Loaded existing emotion scores: {csv_path}")
         return existing
-
-    if not EMOTION_ENABLED:
-        print("Emotion scoring disabled by DISABLE_EMOTION_SCORING.")
-        return {}
 
     mic_wav = find_mic_wav(stream_folder)
     if not mic_wav:
@@ -1232,8 +1221,8 @@ def classify_candidate_emotions(stream_folder, highlights):
 
     timestamps = sorted({h["Timestamp"] for h in highlights}, key=timestamp_to_seconds)
     if len(timestamps) > EMOTION_MAX_CANDIDATES:
-        ranked = sorted(highlights, key=lambda h: h["Score"], reverse=True)
-        timestamps = sorted({h["Timestamp"] for h in ranked[:EMOTION_MAX_CANDIDATES]}, key=timestamp_to_seconds)
+        best = take_best(highlights, EMOTION_MAX_CANDIDATES)
+        timestamps = sorted({h["Timestamp"] for h in best}, key=timestamp_to_seconds)
         print(f"[emotion] Limiting scoring to top {len(timestamps)} candidate timestamps.")
 
     labels = [model.config.id2label.get(index, model.config.id2label.get(str(index), str(index))) for index in range(len(model.config.id2label))]
@@ -1325,38 +1314,22 @@ def format_plain_seconds(seconds):
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 def apply_emotion_scores_to_highlights(highlights, stream_folder):
+    """Attach emotion labels for the CSV. They never change a score: the model
+    is trained on acted speech and called nearly every streamer moment
+    emotional, so a boost decided who reached the judge."""
     if not highlights:
         return
 
     scores_by_timestamp = classify_candidate_emotions(stream_folder, highlights)
-    if not scores_by_timestamp:
-        for h in highlights:
-            h.setdefault("TranscriptScore", h["Score"])
-            h.setdefault("Emotion", "")
-            h.setdefault("EmotionConfidence", "")
-            h.setdefault("EmotionBoost", 0.0)
-        return
-
-    boosted = 0
     for h in highlights:
+        # The score before the hype-phrase boost.
         h["TranscriptScore"] = h["Score"]
         row = scores_by_timestamp.get(h["Timestamp"])
-        if not row:
-            h["Emotion"] = ""
-            h["EmotionConfidence"] = ""
-            h["EmotionBoost"] = 0.0
-            continue
+        h["Emotion"] = row.get("Emotion", "") if row else ""
+        h["EmotionConfidence"] = f"{float(row.get('Confidence') or 0.0):.2f}" if row else ""
 
-        emotion = row.get("Emotion", "")
-        confidence = float(row.get("Confidence") or 0.0)
-        boost = emotion_boost(emotion, confidence)
-        h["Emotion"] = emotion
-        h["EmotionConfidence"] = f"{confidence:.2f}"
-        h["EmotionBoost"] = boost
-        if add_score_boost(h, boost):
-            boosted += 1
-
-    print(f"Emotion scoring attached to {len(scores_by_timestamp)} timestamp(s); boosted {boosted} candidate(s).")
+    if scores_by_timestamp:
+        print(f"Emotion labels attached to {len(scores_by_timestamp)} timestamp(s).")
 
 def find_hype_phrase_matches(text):
     normalized = text.casefold()
@@ -1406,6 +1379,39 @@ def apply_hype_phrase_boost(highlights, transcript_blocks_by_part):
 def timestamp_to_seconds(ts):
     h, m, s = map(int, ts.split(":"))
     return h * 3600 + m * 60 + s
+
+def take_best(highlights, size):
+    """The `size` highest scores, best first.
+
+    Dozens of candidates tie at the cut. Those places are spread evenly over the
+    stream; list order gave them all to its first hours.
+    """
+    ranked = sorted(highlights, key=lambda h: h["Score"], reverse=True)
+    if len(ranked) <= size:
+        return ranked
+    cut = ranked[size]["Score"]
+    best = [h for h in ranked if h["Score"] > cut]
+    tied = sorted((h for h in ranked if h["Score"] == cut), key=lambda h: timestamp_to_seconds(h["Timestamp"]))
+    places = size - len(best)
+    return best + [tied[i * len(tied) // places] for i in range(places)]
+
+def take_distinct_moments(ranked, count, highlight_of=lambda item: item):
+    """The first `count` items of `ranked` that are further apart in time than
+    DEDUP_WINDOW_SECONDS; later ranks fill the places of the repeats.
+
+    The discovery passes and the audio scan title one moment differently, so
+    only the time shows that two candidates are the same clip.
+    """
+    kept = []
+    kept_seconds = []
+    for item in ranked:
+        if len(kept) >= count:
+            break
+        seconds = timestamp_to_seconds(highlight_of(item)["Timestamp"])
+        if all(abs(seconds - other) > DEDUP_WINDOW_SECONDS for other in kept_seconds):
+            kept.append(item)
+            kept_seconds.append(seconds)
+    return kept
 
 def extract_transcript_timestamps(transcript_text):
     """Returns a sorted list of all HH:MM:SS timestamps (in seconds)
@@ -1876,12 +1882,17 @@ def find_audio_scan_candidates(stream_folder, highlights, transcript_blocks_by_p
     part_ranges = build_part_time_ranges(transcript_blocks_by_part)
     all_blocks = flatten_transcript_blocks(transcript_blocks_by_part)
 
-    raw_candidates = []
-    for idx in peak_indices:
-        t = float(times[idx])
-        if any(abs(t - e) <= AUDIO_SCAN_SKIP_NEAR_EXISTING_SECONDS for e in existing_seconds):
-            continue
+    new_peaks = [
+        idx for idx in peak_indices
+        if all(abs(float(times[idx]) - e) > AUDIO_SCAN_SKIP_NEAR_EXISTING_SECONDS for e in existing_seconds)
+    ]
+    # The cap keeps the strongest peaks. Taking them in time order used it up
+    # early and never reached the later hours of a long stream.
+    new_peaks.sort(key=lambda idx: composite[idx], reverse=True)
 
+    raw_candidates = []
+    for idx in sorted(new_peaks[:AUDIO_SCAN_MAX_CANDIDATES]):
+        t = float(times[idx])
         lz = float(loudness_z[idx])
         rz = float(rate_z[idx])
         raw_candidates.append({
@@ -1891,8 +1902,6 @@ def find_audio_scan_candidates(stream_folder, highlights, transcript_blocks_by_p
             "Score": audio_candidate_base_score(lz, rz),
             "SourcePart": part_for_timestamp(t, part_ranges),
         })
-        if len(raw_candidates) >= AUDIO_SCAN_MAX_CANDIDATES:
-            break
 
     AUDIO_SCAN_STATS["candidates_kept"] = len(raw_candidates)
     print(f"[audio-scan] {len(raw_candidates)} candidate(s) remain after skipping ones near existing highlights")
@@ -2277,19 +2286,20 @@ def _run_judge_batch_decisions(pool, keep_n, system_prompt, candidate_data):
                 if total > 0:
                     raw = weighted / total
         if type(raw) in (int, float):
-            # `score` is the expected 0-based criteria index; DECISIONS_SCORE_LEVELS
-            # are labelled 1-10, so shift by one and round.
-            judge_score = min(10, max(1, int(raw + 0.5) + 1))
-            scored.append((judge_score, i, highlight))
+            scored.append((raw, i, highlight))
 
+    # Rank on the unrounded value: rounding first tied most of a group.
     scored.sort(key=lambda item: (item[0], item[2].get("Score", 0), -item[1]), reverse=True)
     ranked = []
     seen_timestamps = set()
-    for judge_score, _i, highlight in scored:
+    for raw, _i, highlight in scored:
         timestamp = highlight["Timestamp"]
         if timestamp in seen_timestamps:
             continue
         seen_timestamps.add(timestamp)
+        # `score` is the expected 0-based criteria index; DECISIONS_SCORE_LEVELS
+        # are labelled 1-10, so shift by one and round.
+        judge_score = min(10, max(1, int(raw + 0.5) + 1))
         ranked_highlight = dict(highlight)
         ranked_highlight["JudgeScore"] = judge_score
         ranked_highlight["Score"] = judge_score
@@ -2464,12 +2474,10 @@ def drop_unsupported(highlights):
 
 def rank_by_service(highlights, top_n):
     """Best rating first; equal ratings keep the better pre-judge score.
-    Of several clips at one timestamp only the best stays."""
-    best = {}
-    for h in sorted(highlights, key=lambda h: (h["ServiceRating"], h["Score"]), reverse=True):
-        best.setdefault(h["Timestamp"].strip(), h)
+    Of several clips of one moment only the best stays."""
+    ranked = sorted(highlights, key=lambda h: (h["ServiceRating"], h["Score"]), reverse=True)
     final = []
-    for h in list(best.values())[:top_n]:
+    for h in take_distinct_moments(ranked, top_n):
         score = min(10, max(1, round(1 + 9 * h["ServiceRating"])))
         final.append({**h, "JudgeScore": score, "Score": score})
     return final
@@ -2488,9 +2496,9 @@ def run_judge_batch(pool, keep_n, judge_instructions, transcript_blocks_by_part=
 
     for i, h in enumerate(pool, start=1):
         # TranscriptScore holds the pre-boost discovery score; Score has
-        # already absorbed EmotionBoost/HypePhraseBoost by judge time, so the
-        # judge gets the raw base plus explicit boosts instead of the same
-        # number under two labels.
+        # already absorbed HypePhraseBoost by judge time, so the judge gets
+        # the raw base plus the explicit boost instead of the same number
+        # under two labels.
         if transcript_blocks_by_part is not None:
             snippet = candidate_transcript_snippet(h, transcript_blocks_by_part)
         else:
@@ -2504,8 +2512,6 @@ def run_judge_batch(pool, keep_n, judge_instructions, transcript_blocks_by_part=
             f"Reason={h['Reason']} | "
             f"TranscriptSnippet={snippet} | "
             f"BaseScore={h.get('TranscriptScore', h['Score'])} | "
-            f"Emotion={h.get('Emotion', '')} {h.get('EmotionConfidence', '')} | "
-            f"EmotionBoost={h.get('EmotionBoost', 0)} | "
             f"HypePhraseBoost={h.get('HypePhraseBoost', 0)}\n"
         )
 
@@ -2591,33 +2597,17 @@ def run_judge_batch(pool, keep_n, judge_instructions, transcript_blocks_by_part=
 
     return ranked
 
-def _judge_halving_round(pool, judge_batch_size, judge_instructions,
-                         transcript_blocks_by_part, round_num):
-    """One halving round: each batch keeps its top half; falls back to score order."""
-    survivors = []
-    num_batches = (len(pool) + judge_batch_size - 1) // judge_batch_size
-    if round_num > 1:
-        print(f"     Judging round {round_num} in {num_batches} batch(es) of up to {judge_batch_size}...")
-
-    for batch_start in range(0, len(pool), judge_batch_size):
-        batch = pool[batch_start:batch_start + judge_batch_size]
-        keep_n = max(1, len(batch) // 2)
-
-        batch_ranked = run_judge_batch(
-            batch,
-            keep_n,
-            judge_instructions,
-            transcript_blocks_by_part,
-        )
-
-        if not batch_ranked:
-            # If a batch fails to parse, fall back to its
-            # top-scored candidates rather than losing the batch.
-            batch_ranked = sorted(batch, key=lambda x: x["Score"], reverse=True)[:keep_n]
-
-        survivors.extend(batch_ranked)
-
-    return survivors
+def _judge_groups(order, group_count, rng):
+    """Deal candidates (best first) into groups of equal strength, so a place in
+    one group means about the same as that place in another."""
+    groups = [[] for _ in range(group_count)]
+    for start in range(0, len(order), group_count):
+        tier = order[start:start + group_count]
+        for group, candidate in zip(rng.sample(groups, len(tier)), tier):
+            group.append(candidate)
+    for group in groups:
+        rng.shuffle(group)  # models favour certain positions in a list
+    return groups
 
 def run_judge_tournament(
     judge_pool,
@@ -2626,63 +2616,71 @@ def run_judge_tournament(
     judge_batch_size=None,
     transcript_blocks_by_part=None,
 ):
-    """Rank candidates in one or more comparative halving rounds."""
+    """Rank the whole pool: JUDGE_ROUNDS times, in new small groups each time.
+
+    One call cannot hold the pool (it exceeds JUDGE_NUM_CTX), and halving
+    rounds left most of TOP_N unranked: 100 -> 50 -> 25 -> 12, with places
+    13-50 filled by pre-judge score. Here nobody is eliminated; the average
+    place in the groups gives the order.
+    """
     if judge_batch_size is None:
         judge_batch_size = max(2, JUDGE_BATCH_SIZE)  # a batch of one never shrinks
 
-    highlights_by_score = sorted(judge_pool, key=lambda x: x["Score"], reverse=True)
-    ranked = []
+    pool = sorted(judge_pool, key=lambda x: x["Score"], reverse=True)
+    if not pool:
+        return []
+    group_count = math.ceil(len(pool) / max(2, judge_batch_size))
+    rounds = min(max(1, JUDGE_ROUNDS), len(pool))
+    places = [[] for _ in pool]  # 0 = first in its group, 1 = last
+    scores = [[] for _ in pool]
 
+    def standing(i):
+        # Without a verdict (yet), a candidate keeps its pre-judge position.
+        return (sum(places[i]) / len(places[i]) if places[i] else (i + 0.5) / len(pool), i)
+
+    order = list(range(len(pool)))
+    rng = random.Random(0)  # same candidates, same groups: reruns are repeatable
+    print(f"     Judging in {rounds} round(s) of {group_count} group(s)...")
     try:
-        if len(judge_pool) <= judge_batch_size:
-            ranked = run_judge_batch(
-                judge_pool,
-                top_n,
-                judge_instructions,
-                transcript_blocks_by_part,
-            )
-        else:
-            num_batches = (len(judge_pool) + judge_batch_size - 1) // judge_batch_size
-            print(f"     Judging in {num_batches} batch(es) of up to {judge_batch_size}...")
-            round1_survivors = _judge_halving_round(
-                judge_pool, judge_batch_size, judge_instructions,
-                transcript_blocks_by_part, round_num=1,
-            )
-
-            print(f"     Round 1 complete, {len(round1_survivors)} candidates advancing to final round")
-            # Extra halving rounds until the survivors fit one judge call.
-            # A single final call over all survivors exceeds JUDGE_NUM_CTX
-            # (50 survivors ~= 8900 prompt tokens vs 6144 on heavy presets),
-            # which fails deterministically - retries can never fix it.
-            survivors = round1_survivors
-            round_num = 2
-            while len(survivors) > judge_batch_size:
-                survivors = _judge_halving_round(
-                    survivors, judge_batch_size, judge_instructions,
-                    transcript_blocks_by_part, round_num=round_num,
+        for round_num in range(1, rounds + 1):
+            for group in _judge_groups(order, group_count, rng):
+                ranked = run_judge_batch(
+                    [pool[i] for i in group],
+                    len(group),
+                    judge_instructions,
+                    transcript_blocks_by_part,
                 )
-                round_num += 1
-
-            ranked = run_judge_batch(
-                survivors,
-                top_n,
-                judge_instructions,
-                transcript_blocks_by_part,
-            )
-
+                if not ranked:
+                    continue  # unreadable reply: the other rounds decide
+                place_of = {h["Timestamp"]: n for n, h in enumerate(ranked)}
+                score_of = {h["Timestamp"]: h.get("JudgeScore") for h in ranked}
+                # Rows the judge left out share the places after the last one.
+                left_out = (len(ranked) + len(group) - 1) / 2
+                for i in group:
+                    timestamp = pool[i]["Timestamp"]
+                    places[i].append((place_of.get(timestamp, left_out) + 0.5) / len(group))
+                    if score_of.get(timestamp) is not None:
+                        scores[i].append(score_of[timestamp])
+            order.sort(key=standing)
+            print(f"     Round {round_num} of {rounds} complete")
     except Exception as e:
-        print("Judge stage failed, falling back to score sort")
+        print("Judge stage stopped early, ranking with the verdicts so far")
         print(e)
-        return highlights_by_score[:top_n]
+        order.sort(key=standing)
 
-    if len(ranked) >= top_n:
-        return ranked[:top_n]
-    elif ranked:
-        seen = set((h["Timestamp"], h["Title"].lower()) for h in ranked)
-        backfill = [h for h in highlights_by_score if (h["Timestamp"], h["Title"].lower()) not in seen]
-        return (ranked + backfill)[:top_n]
-    else:
-        return highlights_by_score[:top_n]
+    final = []
+    chosen = take_distinct_moments(order, top_n, highlight_of=pool.__getitem__)
+    for i in chosen:
+        highlight = dict(pool[i])
+        if scores[i]:
+            highlight["JudgeScore"] = highlight["Score"] = round(sum(scores[i]) / len(scores[i]))
+        final.append(highlight)
+    judged = sum(1 for i in chosen if places[i])
+    print(f"     {judged} of the top {len(final)} were ranked by the judge")
+    if judged < len(final):
+        print(f"     [!] {len(final) - judged} got no readable verdict and kept their pre-judge position")
+    return final
+
 
 # --- Export ---------------------------------------------------------------
 
@@ -2735,7 +2733,7 @@ def write_highlights_csv(stream_folder, final_highlights, top_n):
         writer = csv.writer(f)
         writer.writerow([
             "Rank", "Score", "RawScore", "ScoreCap", "JudgeScore",
-            "TranscriptScore", "Emotion", "EmotionConfidence", "EmotionBoost",
+            "TranscriptScore", "Emotion", "EmotionConfidence",
             "HypePhraseBoost", "HypePhrases",
             "Timestamp", "Title", "Reason", "Category"
         ])
@@ -2749,7 +2747,6 @@ def write_highlights_csv(stream_folder, final_highlights, top_n):
                 h.get("TranscriptScore", h["Score"]),
                 h.get("Emotion", ""),
                 h.get("EmotionConfidence", ""),
-                h.get("EmotionBoost", 0),
                 h.get("HypePhraseBoost", 0),
                 h.get("HypePhrases", ""),
                 h["Timestamp"],
@@ -2761,12 +2758,19 @@ def write_highlights_csv(stream_folder, final_highlights, top_n):
 
 def write_highlights_edl(stream_folder, final_highlights, top_n):
     edl_path = os.path.join(stream_folder, f"top{top_n}_markers.edl")  # VOD root: DaVinci hand-off file
+    write_markers_edl(
+        edl_path, f"TOP{top_n}_HIGHLIGHTS", final_highlights,
+        lambda h: score_to_resolve_color(h["Score"]),
+    )
+    return edl_path
 
+def write_markers_edl(edl_path, edl_title, highlights, color_of):
+    """One DaVinci Resolve marker per highlight. color_of(h) names its color."""
     with open(edl_path, "w", encoding="utf-8", newline="") as f:
-        f.write(f"TITLE: TOP{top_n}_HIGHLIGHTS\n")
+        f.write(f"TITLE: {edl_title}\n")
         f.write("FCM: NON-DROP FRAME\n\n")
 
-        for rank, h in enumerate(final_highlights, start=1):
+        for rank, h in enumerate(highlights, start=1):
             tc = h["Timestamp"]
             if tc.count(":") == 2:
                 tc = tc + ":00"
@@ -2779,7 +2783,7 @@ def write_highlights_edl(stream_folder, final_highlights, top_n):
             end_tc = f"{hh:02d}:{mm:02d}:{ss:02d}:{end_ff:02d}"
 
             title = h["Title"].replace("\n", " ")
-            color = score_to_resolve_color(h["Score"])
+            color = color_of(h)
             category = h.get("Category", "")
             category_tag = f"[{category}] " if category else ""
             marker_text = sanitize_marker_text(f"{category_tag}{title} (Score {h['Score']})")
@@ -2789,8 +2793,6 @@ def write_highlights_edl(stream_folder, final_highlights, top_n):
                 f"{tc} {end_tc} {tc} {end_tc}\n"
             )
             f.write(f" |C:ResolveColor{color} |M:{marker_text} |D:1\n\n")
-
-    return edl_path
 
 def write_run_info(stream_folder, final_highlights):
     """Snapshots the models/settings used and the accumulated pipeline
@@ -2806,10 +2808,11 @@ def write_run_info(stream_folder, final_highlights):
         "judge_num_ctx": JUDGE_NUM_CTX,
         "top_n": TOP_N,
         "judge_pool_size": JUDGE_POOL_SIZE,
+        "judge_rounds": JUDGE_ROUNDS,
         "verify_pool_size": VERIFY_POOL_SIZE,
         "timestamp_tolerance_seconds": TIMESTAMP_TOLERANCE_SECONDS,
         "emotion_enabled": EMOTION_ENABLED,
-        "emotion_boosts": EMOTION_BOOSTS,
+        "dedup_window_seconds": DEDUP_WINDOW_SECONDS,
         "hype_phrases_enabled": HYPE_PHRASES_ENABLED,
         "hype_phrases": HYPE_PHRASES,
         "hype_phrase_window_seconds": HYPE_PHRASE_WINDOW_SECONDS,
@@ -3138,8 +3141,8 @@ Where VERDICT is either PASS or FAIL. Do not add any other text.
 # run_judge_batch() uses /api/chat + think:false like verify/titling - see the
 # qwen3.5 note on OLLAMA_CHAT_URL in pipeline_config.py.
 #
-# If judging comes up short on parsed items, run_judge_tournament() backfills
-# by score rather than losing candidates - verify has no equivalent
+# Candidates without a readable verdict keep their pre-judge position in
+# run_judge_tournament() rather than being lost - verify has no equivalent
 # fallback, which is why it can't afford the same tradeoff.
 JUDGE_INSTRUCTIONS = """You are a deterministic final ranking function for a
 TikTok/Reels/Shorts account with no prior audience or subscribers.
@@ -3163,7 +3166,7 @@ Penalize candidates that:
 - Are only impressive to people who already understand the game mechanics
 - Have vague titles, reasons, or reactions with no identifiable trigger
 
-Treat BaseScore, EmotionBoost, and HypePhraseBoost as weak supporting metadata.
+Treat BaseScore and HypePhraseBoost as weak supporting metadata.
 Do not rank an item highly merely because its numeric fields are high.
 
 EXCLUDE or rank LAST any candidates that are:
@@ -3300,7 +3303,7 @@ def run_stage_emotion(stream_folder):
     with stage_log(stream_folder, stage):
         stage_start = time.time()
 
-        if LLM_BACKEND == "llamacpp":
+        if LLM_BACKEND == "llamacpp" and EMOTION_ENABLED:
             _stop_llama_server(stage)
 
         highlights = require_checkpoint(stream_folder, STAGE_CHECKPOINT_NAMES["audioscan"], stage)
@@ -3332,7 +3335,7 @@ def run_stage_verify(stream_folder):
         highlights = require_checkpoint(stream_folder, STAGE_CHECKPOINT_NAMES["emotion"], stage)
 
         before_trim = len(highlights)
-        highlights = highlights[:VERIFY_POOL_SIZE]
+        highlights = take_best(highlights, VERIFY_POOL_SIZE)
         if before_trim > len(highlights):
             print(f"Trimmed {before_trim - len(highlights)} low-scoring candidate(s) before verification")
 
@@ -3399,24 +3402,15 @@ def run_stage_judge(stream_folder):
         highlights = require_checkpoint(stream_folder, STAGE_CHECKPOINT_NAMES["verify"], stage)
         transcript_blocks_by_part = build_transcript_blocks_by_part(stream_folder)
 
-        judge_pool = highlights[:JUDGE_POOL_SIZE]
+        judge_pool = take_best(highlights, JUDGE_POOL_SIZE)
         print(f"Running judge stage with {len(judge_pool)} candidates...")
 
-        ranked = run_judge_tournament(
+        final_highlights = run_judge_tournament(
             judge_pool,
             JUDGE_INSTRUCTIONS,
             TOP_N,
             transcript_blocks_by_part=transcript_blocks_by_part,
         )
-
-        seen = set()
-        final_highlights = []
-        for h in ranked:
-            key = h["Timestamp"].strip()
-            if key in seen:
-                continue
-            seen.add(key)
-            final_highlights.append(h)
 
         save_checkpoint(stream_folder, STAGE_CHECKPOINT_NAMES[stage], final_highlights)
         record_stage_stats(stream_folder, stage, time.time() - stage_start)

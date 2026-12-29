@@ -18,6 +18,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Iterable
 
 from pipeline_config import (
@@ -25,6 +26,9 @@ from pipeline_config import (
     STEP_FOLDER_NAMES,
     step_subdir,
     AUTO_SLEEP_DELAY_SECONDS,
+    RUN_ALL_WINDOW,
+    PREVIEW_CLIP_SECONDS_AFTER,
+    PREVIEW_CLIP_SECONDS_BEFORE,
     BIG_STEP_LABELS,
     EMOTION_ENABLED,
     EMOTION_MODEL_ID,
@@ -202,7 +206,7 @@ def probe_audio_duration_seconds(audio_path: Path) -> float:
                 str(audio_path),
             ],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=60,
         )
     except FileNotFoundError as exc:
@@ -1504,7 +1508,21 @@ def split_srt_into_chunks(input_path: Path, chunk_minutes: int = DEFAULT_CHUNK_M
     return output_paths
 
 def batch_quote(path: Path | str) -> str:
-    return str(path).replace('"', '""')
+    """Text for between double quotes in a .bat file ("100% win" needs %%)."""
+    return str(path).replace('"', '""').replace("%", "%%")
+
+def write_bat(path: Path, content: str) -> None:
+    """Save a .bat file. VOD titles can hold any character; cmd.exe reads the
+    file in the PC's old code page unless it switches to UTF-8 first."""
+    if not content.isascii():
+        content = content.replace("@echo off\n", "@echo off\nchcp 65001 >nul\n", 1)
+    write_text_crlf(path, content, encoding="utf-8")
+
+def step_command(bat_path: Path | str, *args: str) -> str:
+    """Command line that runs a step .bat. /s plus the outer quotes keep a
+    title like Duo&Friends in one piece; "call" would split it at the &."""
+    quoted = " ".join(f'"{part}"' for part in (bat_path, *args))
+    return f'cmd.exe /d /s /c "{quoted}"'
 
 def count_audio_streams(video_path: Path) -> int | None:
     """How many audio streams video_path has, via ffprobe. Returns None if
@@ -1521,7 +1539,7 @@ def count_audio_streams(video_path: Path) -> int | None:
                 "-of", "json",
                 str(video_path),
             ],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return None
@@ -1551,7 +1569,7 @@ def make_extract_mic_bat_multitrack(target_folder: Path, base_name: str, video_s
     )
     return f'''@echo off
 echo This VOD has separate game/mic audio tracks - extracting and gating/
-echo normalizing the mic track (track index 1) from {base_name}{video_suffix} ...
+echo normalizing the mic track (track index 1) from "{batch_quote(base_name + video_suffix)}" ...
 if not exist "{batch_quote(step1_dir)}" mkdir "{batch_quote(step1_dir)}"
 ffmpeg -i "{batch_quote(video_path)}" -map 0:a:1 -ar 16000 -ac 1 -af "{audio_filters}" "{batch_quote(wav_path)}"
 if errorlevel 1 (
@@ -1562,7 +1580,7 @@ if errorlevel 1 (
     exit /b 1
 )
 echo.
-echo Step 1a complete: mic audio extracted to {mic_wav_name}
+echo Step 1a complete: mic audio extracted to "{batch_quote(mic_wav_name)}"
 echo Step 1b/1c: splitting and saving all mic audio chunks...
 python -u "{batch_quote(organizer_script)}" --prepare-audio-chunks "{batch_quote(wav_path)}" --no-pause
 if errorlevel 1 (
@@ -1609,15 +1627,15 @@ echo This VOD has one merged audio track (Twitch-style).
 echo Step 1 will extract the full mix, split it for Demucs, separate each
 echo chunk, save the separated mic chunks, combine and render the mic track,
 echo then split the rendered track for Whisper.
-echo The full mix remains available as {mixed_wav_name}.
+echo The full mix remains available as "{batch_quote(mixed_wav_name)}".
 echo.
 if not exist "{batch_quote(step1_dir)}" mkdir "{batch_quote(step1_dir)}"
 if exist "{batch_quote(mixed_wav_path)}" (
-    echo Found existing extracted full mix: {mixed_wav_name}
+    echo Found existing extracted full mix: "{batch_quote(mixed_wav_name)}"
     echo Reusing it and skipping full-mix extraction.
     goto isolate_vocals
 )
-echo Step 1a: extracting full mix from {base_name}{video_suffix} ...
+echo Step 1a: extracting full mix from "{batch_quote(base_name + video_suffix)}" ...
 ffmpeg -y -i "{batch_quote(video_path)}" -map 0:a:0 -ar 44100 -ac 2 -f w64 "{batch_quote(mixed_wav_path)}"
 if errorlevel 1 (
     echo.
@@ -1646,9 +1664,9 @@ if errorlevel 1 (
     exit /b 1
 )
 echo.
-echo Step 1d: mic chunks saved in {mic_chunk_dir_name}
-echo Step 1e: Demucs-separated mic audio combined into {combined_wav_name}
-echo Step 1f: rendering the isolated mic track to {mic_wav_name} is complete.
+echo Step 1d: mic chunks saved in "{batch_quote(mic_chunk_dir_name)}"
+echo Step 1e: Demucs-separated mic audio combined into "{batch_quote(combined_wav_name)}"
+echo Step 1f: rendering the isolated mic track to "{batch_quote(mic_wav_name)}" is complete.
 echo Step 1g: splitting the rendered mic track into Whisper chunks...
 python -u "{batch_quote(organizer_script)}" --prepare-audio-chunks "{batch_quote(mic_wav_path)}" --no-pause
 if errorlevel 1 (
@@ -1681,7 +1699,7 @@ if "%~1"=="" (
     exit /b 1
 )
 
-set AUDIO=%~1
+set "AUDIO=%~1"
 
 echo Step 2a: running Whisper on each saved audio chunk...
 echo Whisper model settings are loaded from the organizer script.
@@ -1697,7 +1715,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo Step 2b complete: all chunk SRTs stitched into %~n1.srt
+echo Step 2b complete: all chunk SRTs stitched into "%~n1.srt"
 echo Next: drag the .srt file onto 3_FixSRT.bat
 if not "%RUN_ALL%"=="1" pause
 exit /b 0
@@ -1809,9 +1827,9 @@ if "%~1"=="" (
     exit /b 1
 )
 
-set SRT=%~1
+set "SRT=%~1"
 
-echo {progress_message}: %~nx1
+echo {progress_message}: "%~nx1"
 echo.
 python "{batch_quote(script_path)}" {command} "%SRT%"{out_dir_line} --no-pause
 
@@ -1940,10 +1958,10 @@ ANALYSIS_STAGE_DETAILS = {
     "5b. Audio Scan": {
         "task": "Audio Scan: model-free energy analysis",
         "model": f"Title model when needed: {MODEL}",
-        "next": "Next: Emotion Scoring — load speech-emotion model",
+        "next": "Next: Emotion Scoring — hype phrases and optional emotion labels",
     },
     "5c. Emotion Scoring": {
-        "task": "Emotion Scoring: loading speech-emotion model",
+        "task": "Emotion Scoring: hype phrases and optional emotion labels",
         "model": f"Model: {EMOTION_MODEL_ID}" if EMOTION_ENABLED else "Model: disabled by configuration",
         "next": "Next: Verification — check candidates against transcript",
     },
@@ -2335,9 +2353,9 @@ MINI_DESCRIPTIONS = {
     4: {
         "5a": "Multiple LLM passes over each transcript part propose highlight candidates (Emotion / Gameplay / Viral prompts); junk titles and hallucinated timestamps are filtered.",
         "5b": "Model-free DSP pass over the mic track: loudness + speech-rate arousal peaks not near an LLM candidate become new candidates (catches wordless reactions).",
-        "5c": "The local speech-emotion model scores audio around each candidate; emotion and hype-phrase boosts are applied to the scores.",
+        "5c": "Hype-phrase boosts are applied to the scores. When enabled, the local speech-emotion model also adds labels to the CSV.",
         "5d": "The judge LLM checks each candidate batch against the transcript; unsupported or hallucinated timestamps are dropped.",
-        "5e": "A tournament batch ranks the candidate pool down to TOP_N with a 5-factor priority order.",
+        "5e": "The judge ranks every candidate in small groups, several times over, with a 5-factor priority order. The best TOP_N are kept.",
         "5f": "Rank-calibrated scores become top<N>_highlights.csv, a Resolve EDL marker file, and run_info.json.",
     },
 }
@@ -2529,12 +2547,960 @@ def migrate_legacy_vod_folder(target_folder: Path, events: "queue.Queue | None" 
         announce(f"[layout] Migration complete: {moved} item(s) organized into step folders.")
 
 
-def run_all_gui(target_folder: Path, base_name: str) -> int:
-    """Run the five pipeline steps and record each attempt's wall time.
+class PipelineRun:
+    """One Run All run: starts the steps, follows their output, keeps their
+    state and writes the logs. It draws nothing. ``view`` is the window, with:
+    paint(cell_key), log(text, tag), box(fields), stop_label(text, color) and
+    warn(title, message). They are only called from pump()/stop()."""
 
-    Successful, skipped, failed, and stopped attempts are appended to
-    ``View_Pipeline_Duration_History.csv`` beside this script. The duration viewer
-    displays averages from successful attempts.
+    def __init__(self, target_folder: Path, base_name: str) -> None:
+        self.view = None
+        self.target_folder = target_folder.resolve()
+        self.base_name = base_name
+        self.steps = build_run_all_steps(self.target_folder, base_name)
+        self.events: queue.Queue[tuple[str, object]] = queue.Queue()
+        self.exit_code = 0
+        self.run_id = f"{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}"
+        self.run_log = make_step6_log_path(self.target_folder).open("w", encoding="utf-8", buffering=1)
+        self.run_log_closed = False
+        self.run_log.write("Step 6 run log\n")
+        self.run_log.write(f"Pog Engine: {RUN_ALL_VERSION}\n")
+        self.run_log.write(f"Started: {datetime.now().isoformat(timespec='seconds')}\n")
+        self.run_log.write(f"Run ID: {self.run_id}\n")
+        self.run_log.write(f"Folder: {self.target_folder}\n")
+        self.run_log.write(f"Base name: {base_name}\n\n")
+
+        # Stop-button state: current step's subprocess (so Stop can kill it) and
+        # whether a stop was requested (so a killed step reports "Stopped" not
+        # "Failed").
+        self.process: subprocess.Popen | None = None
+        self.stop_requested = False
+
+        # Per-step logs: steps 1-4 each get their own log file inside their step
+        # folder, fed from the captured subprocess output while that step runs
+        # (the combined step6_run_*.log stays at the VOD root; step 5 writes its
+        # own per-sub-stage logs).
+        self.step_log_file: dict = {"handle": None, "index": None}
+
+        self.box_mode = "live"  # live | finished | failed | stopped | sleep-cancelled
+        self.box_step: int | None = None
+        self.step_state: list[str] = ["Waiting"] * len(self.steps)
+        self.mini_state: dict[tuple[int, str], str] = {}
+        self.mini_detail: dict[tuple[int, str], str] = {}
+        self.sync_state: list[str] = [GUI_PROGRESS_RED] * (len(self.steps) - 1)
+        self.finish_lit = False
+        self.step_runtime: list[dict[str, str]] = []
+        is_single_track = _vod_is_single_track(self.target_folder) is True
+        self.route_name = "TWITCH VOD" if is_single_track else "LOCAL VOD"
+
+        for index, _step in enumerate(self.steps):
+            process_detail, model_detail = _step_model_details(index, self.target_folder)
+            self.step_runtime.append(
+                {
+                    "task": "",
+                    "model": model_detail,
+                    "message": process_detail,
+                    "next": _initial_next_detail(index, self.target_folder),
+                    "stage": "",
+                }
+            )
+            minis = _mini_stages_for_step(index, self.target_folder)
+            for position, (code, _name) in enumerate(minis):
+                self.mini_state[(index, code)] = "Waiting"
+                self.mini_detail[(index, code)] = (
+                    f"Waiting for Step {index + 1}" if position == 0
+                    else f"Waiting for {minis[position - 1][0]}"
+                )
+
+    def start(self) -> None:
+        # One-time layout migration for pre-redesign VOD folders.
+        migrate_legacy_vod_folder(self.target_folder, self.events)
+        threading.Thread(target=self.worker, daemon=True).start()
+
+    def close(self) -> None:
+        self.close_step_log()
+        self.close_run_log()
+
+    def append_log(self, text: str, tag: str | None = None) -> None:
+        self.view.log(text, tag or _console_log_tag(text))
+        self.write_run_log(text)
+
+    def set_status_box(
+        self,
+        title: str,
+        code_text: str,
+        name_text: str,
+        state_word: str,
+        state_color: str,
+        detail_text: str,
+        *,
+        show_github: bool = False,
+    ) -> None:
+        self.view.box(
+            title, code_text, name_text, state_word, state_color, detail_text, show_github=show_github
+        )
+
+    def open_step_log(self, index: int) -> None:
+        self.close_step_log()
+        log_path = step_subdir(self.target_folder, index + 1) / f"log_step{index + 1}.txt"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.step_log_file["handle"] = open(log_path, "a", encoding="utf-8")
+        self.step_log_file["handle"].write(
+            f"\n{'=' * 60}\nRun started: {datetime.now().isoformat(timespec='seconds')}\n{'=' * 60}\n"
+        )
+        self.step_log_file["index"] = index
+
+    def close_step_log(self) -> None:
+        handle = self.step_log_file["handle"]
+        if handle is not None:
+            try:
+                handle.close()
+            except Exception:
+                pass
+        self.step_log_file["handle"] = None
+        self.step_log_file["index"] = None
+
+    def write_step_log(self, index: int, line: str) -> None:
+        handle = self.step_log_file["handle"]
+        if handle is not None and self.step_log_file["index"] == index:
+            try:
+                handle.write(line)
+                handle.flush()
+            except Exception:
+                pass
+
+    def write_run_log(self, text: str) -> None:
+        if self.run_log_closed:
+            return
+        self.run_log.write(text)
+        self.run_log.flush()
+
+    def close_run_log(self) -> None:
+        if self.run_log_closed:
+            return
+        self.run_log.write(f"\nClosed: {datetime.now():%Y-%m-%d %H:%M:%S}\n")
+        self.run_log.close()
+        self.run_log_closed = True
+
+    def _short_label(self, index: int) -> str:
+        raw = self.steps[index].label
+        return raw.split(". ", 1)[1] if ". " in raw else raw
+
+    def _mini_key(self, index: int, code: str) -> str:
+        return f"mini:{index}:{code}"
+
+    def _active_mini(self, index: int) -> tuple[str, str]:
+        """The mini cell that represents this step right now (running first,
+        then the most significant non-waiting state, then simply the first)."""
+        codes = _mini_stages_for_step(index, self.target_folder)
+        for phase in ("Running", "Failed", "Stopped", "Done", "Skipped"):
+            for code, _name in codes:
+                if self.mini_state.get((index, code)) == phase:
+                    return code, phase
+        return codes[0][0], "Waiting"
+
+    def refresh_status_box(self) -> None:
+        if self.box_mode != "live":
+            return
+        index = self.box_step
+        if index is None:
+            self.set_status_box("STANDBY", "", "", "", GUI_WHITE, "Warming up the pipeline...")
+            return
+        code, state = self._active_mini(index)
+        name = dict(_mini_stages_for_step(index, self.target_folder)).get(code, "")
+        state_words = {
+            "Waiting": "WAITING", "Running": "WORKING", "Done": "DONE",
+            "Skipped": "DONE", "Failed": "FAILED", "Stopped": "STOPPED",
+        }
+        runtime = self.step_runtime[index]
+        detail = runtime["message"] or runtime["task"] or ""
+        if len(detail) > 220:
+            detail = detail[:217] + "..."
+        self.set_status_box(
+            f"STEP {index + 1}: {self._short_label(index).upper()}",
+            code.upper(), name.upper(),
+            state_words.get(state, state.upper()),
+            GUI_STATE_COLORS.get(state, GUI_WHITE),
+            detail,
+            show_github=(state == "Failed"),
+        )
+
+    def set_mini_stage(self, index: int, code: str, status: str, detail: str) -> None:
+        key = (index, code)
+        if key not in self.mini_state:
+            return
+        self.mini_state[key] = status
+        if detail:
+            self.mini_detail[key] = detail
+        self.view.paint(self._mini_key(index, code))
+
+    def set_step_mini(self, index: int, code: str, status: str, detail: str) -> None:
+        stage_names = dict(_mini_stages_for_step(index, self.target_folder))
+        if code not in stage_names:
+            return
+        self.step_runtime[index]["stage"] = f"{code}. {stage_names[code]}"
+        self.set_mini_stage(index, code, status, detail)
+        if self.step_state[index] == "Running":
+            self.box_step = index
+            self.refresh_status_box()
+
+    def set_all_step_minis(self, index: int, status: str, detail: str) -> None:
+        for code, _name in _mini_stages_for_step(index, self.target_folder):
+            self.set_step_mini(index, code, status, detail)
+
+    def begin_step_minis(self, index: int) -> None:
+        first_code, _name = _mini_stages_for_step(index, self.target_folder)[0]
+        self.set_step_mini(index, first_code, "Running", "Starting mini-process")
+
+    def _mark_active_mini(self, index: int, status: str) -> None:
+        """On a big-step failure/stop, push that state onto the live mini cell."""
+        codes = _mini_stages_for_step(index, self.target_folder)
+        target = None
+        for code, _name in codes:
+            if self.mini_state.get((index, code)) == "Running":
+                target = code
+                break
+        if target is None:
+            for code, _name in codes:
+                if self.mini_state.get((index, code)) not in {"Waiting", "Done", "Skipped"}:
+                    target = code
+                    break
+        if target is not None:
+            self.set_mini_stage(index, target, status, status.upper())
+
+    def set_step_status(self, index: int, value: str) -> None:
+        self.step_state[index] = value
+        if value == "Running":
+            self.begin_step_minis(index)
+        elif value in {"Done", "Skipped"}:
+            self.set_all_step_minis(index, value, "Big-step output is ready")
+            self.step_runtime[index]["next"] = ""
+        elif value == "Failed":
+            self._mark_active_mini(index, "Failed")
+        elif value == "Stopped":
+            self._mark_active_mini(index, "Stopped")
+        self.update_syncs()
+        self.update_finish()
+        self.box_step = index
+        self.view.paint(f"st:{index}")
+        self.refresh_status_box()
+
+    def update_syncs(self) -> None:
+        """SYNC:j lights when step j finished and step j+1 started (concept rule).
+        While step j+1 is still running, the lit sync cycles green-to-green
+        like the in-progress mini cells; it settles solid neon when that step
+        finishes."""
+        for j in range(len(self.steps) - 1):
+            prev_done = self.step_state[j] in {"Done", "Skipped"}
+            next_started = self.step_state[j + 1] in {"Running", "Done", "Skipped", "Failed", "Stopped"}
+            if not (prev_done and next_started):
+                new_state = GUI_PROGRESS_RED
+            elif self.step_state[j + 1] == "Running":
+                new_state = "Running"
+            else:
+                new_state = GUI_NEON_GREEN
+            if new_state != self.sync_state[j]:
+                self.sync_state[j] = new_state
+                self.view.paint(f"sync:{j}")
+
+    def update_finish(self) -> None:
+        lit = all(state in {"Done", "Skipped"} for state in self.step_state)
+        if lit != self.finish_lit:
+            self.finish_lit = lit
+            self.view.paint("finish")
+
+    def update_step_detail(self, index: int, message: str) -> None:
+        self.step_runtime[index]["message"] = message
+        if self.box_step == index:
+            self.refresh_status_box()
+
+    def render_step_detail(self, index: int) -> None:
+        if self.box_step == index:
+            self.refresh_status_box()
+
+    def update_step_from_output(self, index: int, raw_line: str) -> None:
+        line = _strip_console_ansi(raw_line)
+        if not line:
+            return
+        lowered = line.casefold()
+        state = self.step_runtime[index]
+
+        if index == 0:
+            if _vod_is_single_track(self.target_folder) is True:
+                if "step 1a: extracting full mix" in lowered:
+                    state["next"] = "Next: Split the full mix into Demucs input chunks"
+                    self.set_step_mini(index, "1a", "Running", line[:120])
+                elif "step 1b/1c:" in lowered:
+                    state["next"] = "Next: Run Demucs on every saved input chunk"
+                    self.set_step_mini(index, "1a", "Done", "Full mixed audio extracted")
+                    self.set_step_mini(index, "1b", "Running", line[:120])
+                elif "extracting demucs chunk" in lowered:
+                    state["next"] = "Next: Finish preparing Demucs input chunks"
+                    self.set_step_mini(index, "1b", "Running", line[:120])
+                elif "demucs input chunks ready" in lowered:
+                    state["next"] = "Next: Separate each Demucs input chunk"
+                    self.set_step_mini(index, "1b", "Done", "Demucs input chunks and manifest saved")
+                    self.set_step_mini(index, "1c", "Running", "Starting per-chunk Demucs separation")
+                elif "running:" in lowered and "demucs" in lowered:
+                    self.set_step_mini(index, "1c", "Running", line[:120])
+                elif "mic chunks ready" in lowered:
+                    state["next"] = "Next: Combine separated mic chunks"
+                    self.set_step_mini(index, "1c", "Done", "Every input chunk separated")
+                    self.set_step_mini(index, "1d", "Done", "Separated mic chunks and manifest saved")
+                elif "combined separated mic audio" in lowered:
+                    state["next"] = "Next: Render the final 16 kHz mono mic track"
+                    self.set_step_mini(index, "1e", "Done", "Separated mic chunks combined")
+                elif "saved rendered voice track" in lowered:
+                    state["next"] = "Next: Prepare the Whisper chunk set"
+                    self.set_step_mini(index, "1f", "Done", "Rendered 16 kHz mono mic WAV saved")
+                elif "preparing " in lowered:
+                    state["next"] = "Next: Finish saving the Whisper chunk set"
+                    self.set_step_mini(index, "1g", "Running", line[:120])
+                elif "finished preparing " in lowered:
+                    state["next"] = ""
+                    self.set_step_mini(index, "1g", "Done", "Whisper chunks and timing manifest saved")
+                elif "done! rendered mic audio and saved whisper chunks" in lowered:
+                    state["next"] = ""
+                    self.set_all_step_minis(index, "Done", "Rendered mic WAV and Whisper chunks ready")
+            else:
+                if "separate game/mic audio tracks" in lowered:
+                    state["next"] = "Next: Extract, then split and save all mic chunks"
+                    self.set_step_mini(index, "1a", "Running", "ffmpeg is extracting track 1")
+                elif "step 1a:" in lowered or "step 1a complete" in lowered:
+                    state["next"] = "Next: Split and save all mic chunks"
+                    self.set_step_mini(index, "1a", "Running", line[:120])
+                elif "step 1b/1c:" in lowered or "preparing " in lowered:
+                    state["next"] = "Next: Finish saving the chunk set"
+                    self.set_step_mini(index, "1a", "Done", "Mic audio extraction complete")
+                    self.set_step_mini(index, "1b", "Running", line[:120])
+                elif "extracting chunk" in lowered or "using preserved audio chunk:" in lowered:
+                    self.set_step_mini(index, "1b", "Running", line[:120])
+                elif "finished preparing " in lowered:
+                    state["next"] = ""
+                    self.set_step_mini(index, "1a", "Done", "Mic audio extracted")
+                    self.set_step_mini(index, "1b", "Done", "All audio chunks split")
+                    self.set_step_mini(index, "1c", "Done", "Chunk files and timing manifest saved")
+                elif "done! mic audio and saved chunks" in lowered:
+                    state["next"] = ""
+                    self.set_all_step_minis(index, "Done", "Mic WAV and saved chunks ready")
+        elif index == 1:
+            if "transcribing " in lowered and "saved chunk(s)" in lowered:
+                state["next"] = "Next: Finish Whisper for every saved chunk"
+                self.set_step_mini(index, "2a", "Running", line[:120])
+            elif "running whisper for chunk" in lowered:
+                state["next"] = "Next: Process the next saved chunk"
+                self.set_step_mini(index, "2a", "Running", line[:120])
+            elif "all chunk srts finished" in lowered:
+                state["next"] = "Next: Stitch all chunk SRTs"
+                self.set_step_mini(index, "2a", "Done", "Every chunk SRT completed")
+                self.set_step_mini(index, "2b", "Running", "Combining shifted timestamps")
+            elif "stitched " in lowered and "subtitle block" in lowered:
+                state["next"] = ""
+                self.set_step_mini(index, "2a", "Done", "Every chunk SRT completed")
+                self.set_step_mini(index, "2b", "Done", line[:120])
+        elif index == 2:
+            if "fixing srt" in lowered:
+                state["next"] = "Next: Repair timestamps and remove adjacent repeats"
+                self.set_step_mini(index, "3a", "Done", "SRT input loaded")
+                self.set_step_mini(index, "3b", "Running", "Checking timestamp order")
+            elif "removed " in lowered and "repeated" in lowered:
+                self.set_step_mini(index, "3b", "Done", "Timestamp pass complete")
+                self.set_step_mini(index, "3c", "Done", line[:120])
+            elif "fixed file saved" in lowered:
+                state["next"] = ""
+                self.set_all_step_minis(index, "Done", "Fixed SRT ready")
+        elif index == 3:
+            if "splitting srt" in lowered:
+                state["next"] = "Next: Regroup captions into transcript parts"
+                self.set_step_mini(index, "4a", "Done", "Fixed SRT input loaded")
+                self.set_step_mini(index, "4b", "Running", "Merging captions into thought blocks")
+            elif "created:" in lowered:
+                state["next"] = "Next: Write transcript_part files"
+                self.set_step_mini(index, "4b", "Done", "Thought blocks merged")
+                self.set_step_mini(index, "4c", "Done", "Time ranges assigned")
+                self.set_step_mini(index, "4d", "Running", "Writing transcript_part files")
+            elif "chunk length:" in lowered:
+                state["next"] = ""
+                self.set_all_step_minis(index, "Done", "Transcript parts ready")
+
+        if index == 1:
+            if "transcribing " in lowered and "saved chunk(s)" in lowered:
+                state["task"] = "Running Whisper once per saved chunk"
+                state["message"] = line[:220]
+            elif "running whisper for chunk" in lowered:
+                state["task"] = "Running fresh Whisper process for chunk"
+                state["message"] = line[:220]
+            elif "all chunk srts finished" in lowered:
+                state["task"] = "Stitching chunk transcripts"
+                state["message"] = line[:220]
+            elif "stitched " in lowered and "subtitle block" in lowered:
+                state["task"] = "Connected SRT timestamps written"
+                state["message"] = line[:220]
+
+        if index == 4:
+            for stage_label, stage_info in ANALYSIS_STAGE_DETAILS.items():
+                if stage_label.casefold() not in lowered:
+                    continue
+                state["stage"] = stage_label
+                code, _name = ANALYSIS_STAGE_BY_LABEL[stage_label.casefold()]
+                if "checkpoint already exists, skipping" in lowered:
+                    state["task"] = f"Finished earlier: {stage_info['task']}"
+                    state["message"] = "Checkpoint found; this mini-process resumed without rerunning."
+                    self.set_mini_stage(index, code, "Skipped", "Checkpoint reused")
+                else:
+                    state["task"] = f"Running mini-process: {stage_info['task']}"
+                    state["message"] = "Reading live analyzer output..."
+                    self.set_mini_stage(index, code, "Running", "Live output received")
+                state["model"] = stage_info["model"]
+                state["next"] = stage_info["next"]
+                break
+
+            if "stage finished in " in lowered and state["stage"]:
+                code, _name = ANALYSIS_STAGE_BY_LABEL[state["stage"].casefold()]
+                self.set_mini_stage(index, code, "Done", line[:74])
+            elif "speech emotion scoring" in lowered:
+                state["task"] = "Running mini-process: Emotion Scoring"
+                state["model"] = f"Model: {EMOTION_MODEL_ID}" if EMOTION_ENABLED else "Model: disabled by configuration"
+            elif "full-file audio scan" in lowered:
+                state["task"] = "Running mini-process: Audio Scan"
+                state["model"] = f"Title model when needed: {MODEL}"
+            elif "verifying " in lowered:
+                state["task"] = "Running mini-process: Verification"
+                state["model"] = f"Model: {JUDGE_LABEL}"
+            elif "running judge stage" in lowered or "judging in " in lowered:
+                state["task"] = "Running mini-process: Judging"
+                state["model"] = f"Model: {JUDGE_LABEL}"
+            elif "loading ollama model" in lowered or (
+                "ollama model" in lowered and " ready in " in lowered
+            ) or "llama-server model ready" in lowered:
+                # Cold model load; surface it on the active mini-process cell
+                # instead of looking like a silent hang.
+                if state["stage"]:
+                    mini_code, _mini_name = ANALYSIS_STAGE_BY_LABEL[state["stage"].casefold()]
+                    self.set_mini_stage(index, mini_code, "Running", line[:120])
+            elif "top " in lowered and " highlights saved" in lowered:
+                state["task"] = "Running mini-process: Export"
+                state["model"] = "Model: none"
+
+        model_match = re.search(
+            r"(?:^|(?<!VAD ))Model(?: metadata source)?:\s*(.+)",
+            line,
+            flags=re.IGNORECASE,
+        )
+        if model_match:
+            state["model"] = f"Loaded Model: {model_match.group(1).strip()}"
+
+        action_patterns = (
+            r"^Step \d+/\d+:",
+            r"^Transcribing ",
+            r"^Fixing ",
+            r"^Splitting ",
+            r"Analyzing transcript_part",
+            r"Generating titles for ",
+            r"Saved \d+ emotion score",
+            r"Response received in ",
+            r"^Found \d+ transcript part",
+            r"^Running judge stage",
+        )
+        if any(re.search(pattern, line, flags=re.IGNORECASE) for pattern in action_patterns):
+            state["task"] = line[:180]
+        elif "found output:" in lowered:
+            state["message"] = line[:220]
+        elif "stage finished in " in lowered:
+            state["message"] = line[:180]
+        elif line.startswith("[") and ("[" in line[1:] or "]" in line):
+            state["message"] = f"Latest: {line[:180]}"
+        self.render_step_detail(index)
+
+    def run_step_process(self, index: int, step: RunAllStep) -> bool:
+        step_started_perf = time.perf_counter()
+        step_started_at = datetime.now()
+        duration_recorded = False
+
+        def record_duration(
+            status: str,
+            *,
+            elapsed_override: float | None = None,
+            note: str = "",
+        ) -> None:
+            nonlocal duration_recorded
+            if duration_recorded:
+                return
+            finished_at = datetime.now()
+            elapsed = (
+                elapsed_override
+                if elapsed_override is not None
+                else time.perf_counter() - step_started_perf
+            )
+            record_big_step_duration(
+                run_id=self.run_id,
+                target_folder=self.target_folder,
+                step_number=index + 1,
+                step_label=step.label,
+                status=status,
+                duration_seconds=elapsed,
+                started_at=step_started_at,
+                finished_at=finished_at,
+            )
+            suffix = f" {note}" if note else ""
+            self.events.put(("log", f"[DURATION] {step.label}: {elapsed:.1f}s ({status}){suffix}\n"))
+            duration_recorded = True
+
+        step_path = self.target_folder / step.bat_name
+        if not step_path.exists():
+            record_duration("Failed")
+            self.events.put(("status", (index, "Failed")))
+            self.events.put(("failed", f"Missing step script: {step_path}"))
+            return False
+
+        if step.expected_kind is not None:
+            existing_output, _ = run_all_file_info(self.target_folder, self.base_name, step.expected_kind)
+            if existing_output is not None:
+                previous_duration = latest_completed_step_duration(self.target_folder, index + 1)
+                if previous_duration is None:
+                    record_duration("Skipped", note="no previous completed duration")
+                    previous_detail = "No previous completed duration was found."
+                else:
+                    record_duration(
+                        "Skipped",
+                        elapsed_override=previous_duration,
+                        note="reused previous completed duration",
+                    )
+                    previous_detail = f"Previous completed duration: {previous_duration:.1f}s."
+                self.events.put(("status", (index, "Skipped")))
+                self.events.put((
+                    "detail",
+                    (index, f"Output already exists: {existing_output}. {previous_detail}"),
+                ))
+                self.events.put(("log", f"\n--- {step.label} ---\n"))
+                self.events.put(("log", f"Skipping because output already exists: {existing_output}\n"))
+                self.events.put(("log", f"{previous_detail}\n"))
+                self.events.put(("progress", index + 1))
+                return True
+
+        if step.bat_name == "5_AnalyzeHighlights.bat":
+            judge_api = judge_uses_api()
+            if LLM_BACKEND == "llamacpp":
+                # Managed server: pipeline will start/stop llama-server itself and hot-swap
+                # GGUFs between discovery and judge. Just verify the GGUF files exist;
+                # don't require the server to already be running.
+                def _resolve_llama(role: str) -> str:
+                    if role == "discovery":
+                        p = (LLAMA_DISCOVERY_MODEL_PATH or "").strip()
+                        if p:
+                            return p
+                        return (LLAMA_MODEL_PATH or "").strip()
+                    p = (LLAMA_JUDGE_MODEL_PATH or "").strip()
+                    if p:
+                        return p
+                    p2 = (LLAMA_DISCOVERY_MODEL_PATH or "").strip()
+                    if p2:
+                        return p2
+                    return (LLAMA_MODEL_PATH or "").strip()
+                missing = []
+                seen_paths: set[str] = set()
+                for role in (("discovery",) if judge_api else ("discovery", "judge")):
+                    pp = _resolve_llama(role)
+                    if pp in seen_paths:
+                        continue
+                    seen_paths.add(pp)
+                    if not pp or not Path(pp).exists():
+                        missing.append((role, pp or "(empty)"))
+                if missing:
+                    msg_lines = "\n".join(f"  - {role}: {pp}" for role, pp in missing)
+                    message = f"llama.cpp GGUF not found for managed server:\n{msg_lines}\nSet LLAMA_DISCOVERY_MODEL_PATH / LLAMA_JUDGE_MODEL_PATH (or LLAMA_MODEL_PATH) in pipeline_config.py or the configurator."
+                    record_duration("Failed")
+                    self.events.put(("status", (index, "Failed")))
+                    self.events.put(("detail", (index, "GGUF missing - cannot start managed llama-server.")))
+                    self.events.put(("log", f"\n--- {step.label} ---\n{message}\n"))
+                    self.events.put(("ollama_unavailable", message))
+                    self.events.put(("failed", message))
+                    return False
+            elif LLM_BACKEND == "api":
+                # Hosted API: only free checks (address, model, key). Imported
+                # here so the local backends never depend on llm_api.py.
+                try:
+                    import llm_api
+                except ImportError as exc:
+                    message = f"Could not load llm_api.py for the hosted API: {exc}\nRun Update_PogEngine.bat --force to restore it."
+                else:
+                    message = None
+                    if judge_api:
+                        message = llm_api.readiness_problem(API_BASE_URL, MODEL)
+                        if not message:
+                            message = llm_api.readiness_problem(
+                                JUDGE_API_BASE_URL, JUDGE_API_MODEL, probe=False,
+                                key_env=getattr(llm_api, "JUDGE_KEY_ENV", "POG_JUDGE_API_KEY"),
+                                url_name="JUDGE_API_BASE_URL", model_name="JUDGE_API_MODEL")
+                    else:
+                        for model_name in dict.fromkeys((MODEL, JUDGE_MODEL)):
+                            message = llm_api.readiness_problem(API_BASE_URL, model_name)
+                            if message:
+                                break
+                if message:
+                    record_duration("Failed")
+                    self.events.put(("status", (index, "Failed")))
+                    self.events.put(("detail", (index, "The hosted API must be ready before Step 5 can start.")))
+                    self.events.put(("log", f"\n--- {step.label} ---\n{message}\n"))
+                    self.events.put(("ollama_unavailable", message))
+                    self.events.put(("failed", message))
+                    return False
+            else:
+                base_url = ollama_base_url(OLLAMA_URL)
+                if not ollama_is_reachable(base_url):
+                    message = ollama_not_ready_message(base_url)
+                    record_duration("Failed")
+                    self.events.put(("status", (index, "Failed")))
+                    self.events.put(("detail", (index, "Ollama must be running before Step 5 can start.")))
+                    self.events.put(("log", f"\n--- {step.label} ---\n{message}\n"))
+                    self.events.put(("ollama_unavailable", message))
+                    self.events.put(("failed", message))
+                    return False
+
+            if LLM_BACKEND != "api" and judge_api:
+                try:
+                    import llm_api
+                except ImportError as exc:
+                    message = f"Could not load llm_api.py for the judge API: {exc}\nRun Update_PogEngine.bat --force to restore it."
+                else:
+                    message = llm_api.readiness_problem(
+                        JUDGE_API_BASE_URL, JUDGE_API_MODEL,
+                        key_env=getattr(llm_api, "JUDGE_KEY_ENV", "POG_JUDGE_API_KEY"),
+                        url_name="JUDGE_API_BASE_URL", model_name="JUDGE_API_MODEL")
+                if message:
+                    record_duration("Failed")
+                    self.events.put(("status", (index, "Failed")))
+                    self.events.put(("detail", (index, "The judge API must be ready before Step 5 can start.")))
+                    self.events.put(("log", f"\n--- {step.label} ---\n{message}\n"))
+                    self.events.put(("ollama_unavailable", message))
+                    self.events.put(("failed", message))
+                    return False
+
+        self.events.put(("status", (index, "Running")))
+        self.events.put(("detail", (index, f"Started {step.bat_name}; waiting for its live output.")))
+        self.events.put(("log", f"\n--- {step.label} ---\n"))
+
+        args: list[str] = []
+        if step.input_kind is not None:
+            input_path, input_description = run_all_file_info(self.target_folder, self.base_name, step.input_kind)
+            if input_path is None:
+                record_duration("Failed")
+                self.events.put(("status", (index, "Failed")))
+                self.events.put(("failed", f"{step.label} could not find input file:\n{input_description}"))
+                return False
+            self.events.put(("detail", (index, f"Input: {input_path}\nRunning: {step.bat_name}")))
+            self.events.put(("log", f"Using input: {input_path}\n"))
+            if step.pass_input:
+                args.append(str(input_path))
+
+        command = step_command(step_path, *args)
+        env = os.environ.copy()
+        env["RUN_ALL"] = "1"
+        # Keep every child Python process line-buffered even when the GUI is
+        # launched with pythonw and the batch process has no console window.
+        env["PYTHONUNBUFFERED"] = "1"
+        # The output is read as UTF-8 below; without this, printing a title
+        # that the PC's code page lacks would crash the step.
+        env["PYTHONIOENCODING"] = "utf-8"
+        self.events.put(("detail", (index, f"Subprocess: {step.bat_name}\nCommand started; live output is being forwarded below.")))
+        self.events.put(("log", f"[LIVE] Starting subprocess: {command}\n"))
+
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=self.target_folder,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception as exc:
+            record_duration("Failed")
+            self.events.put(("status", (index, "Failed")))
+            self.events.put(("failed", f"{step.label} could not start: {exc}"))
+            return False
+        self.process = process
+        assert process.stdout is not None
+        try:
+            while True:
+                line = process.stdout.readline()
+                if line:
+                    self.events.put(("output", (index, line)))
+                    continue
+                if process.poll() is not None:
+                    break
+                time.sleep(0.01)
+        finally:
+            process.stdout.close()
+
+        return_code = process.wait()
+        self.process = None
+
+        if self.stop_requested:
+            record_duration("Stopped")
+            self.events.put(("status", (index, "Stopped")))
+            return False
+
+        if return_code:
+            record_duration("Failed")
+            self.events.put(("status", (index, "Failed")))
+            self.events.put(("failed", f"{step.label} failed with exit code {return_code}."))
+            return False
+
+        if step.expected_kind is not None:
+            expected_output, expected_description = run_all_file_info(
+                self.target_folder, self.base_name, step.expected_kind
+            )
+            if expected_output is None:
+                record_duration("Failed")
+                self.events.put(("status", (index, "Failed")))
+                self.events.put(("failed", f"{step.label} did not create expected file:\n{expected_description}"))
+                return False
+            self.events.put(("detail", (index, f"Output verified: {expected_output}")))
+            self.events.put(("log", f"Found output: {expected_output}\n"))
+
+        record_duration("Done")
+        self.events.put(("status", (index, "Done")))
+        self.events.put(("progress", index + 1))
+        return True
+
+    def kill_process_tree(self, process: subprocess.Popen | None) -> None:
+        if process is None or process.poll() is not None:
+            return  # nothing running, or it already exited on its own
+        try:
+            # taskkill /T kills the whole tree, not just cmd.exe - Popen.
+            # terminate() alone only signals cmd.exe, which won't reliably
+            # take python.exe (and whatever it's waiting on) down with it.
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                capture_output=True, timeout=15,
+            )
+            self.events.put(("log", f"[stop] Killed process tree (PID {process.pid}).\n"))
+        except Exception as exc:
+            self.events.put(("log", f"[stop] taskkill failed: {exc}\n"))
+
+    def request_system_sleep(self) -> None:
+        """Put Windows to sleep after a successful, opted-in pipeline run.
+
+        Waits AUTO_SLEEP_DELAY_SECONDS first. Any mouse movement or
+        keystroke during that countdown cancels the sleep entirely, so an
+        actively used PC stays awake and the GUI returns to its Done state.
+        """
+        delay_seconds = max(0, int(AUTO_SLEEP_DELAY_SECONDS))
+        if delay_seconds > 0:
+            self.events.put((
+                "log",
+                f"[sleep] PC will sleep in {delay_seconds}s. "
+                "Move the mouse or press any key to cancel.\n",
+            ))
+            start_tick = _last_input_tick()
+            deadline = time.monotonic() + delay_seconds
+            while time.monotonic() < deadline:
+                tick = _last_input_tick()
+                if (
+                    start_tick is not None
+                    and tick is not None
+                    and ((tick - start_tick) & 0xFFFFFFFF) != 0
+                ):
+                    self.events.put(("sleep_cancelled", None))
+                    return
+                time.sleep(0.5)
+        try:
+            import ctypes
+
+            set_suspend_state = ctypes.windll.powrprof.SetSuspendState
+            set_suspend_state.argtypes = [ctypes.c_bool, ctypes.c_bool, ctypes.c_bool]
+            set_suspend_state.restype = ctypes.c_bool
+            if not set_suspend_state(False, False, False):
+                raise OSError("SetSuspendState returned FALSE")
+        except Exception as exc:
+            self.events.put(("log", f"[sleep] Could not put the PC to sleep: {exc}\n"))
+
+    def unload_ollama_models_now(self) -> None:
+        if LLM_BACKEND == "llamacpp":
+            self.events.put(("log", "[stop] llama-server keeps model resident (llamacpp backend - no unload).\n"))
+            return
+        if LLM_BACKEND == "api":
+            self.events.put(("log", "[stop] Hosted API backend - no local model to unload.\n"))
+            return
+        for model_name in ((MODEL,) if judge_uses_api() else (MODEL, JUDGE_MODEL)):
+            try:
+                requests.post(
+                    OLLAMA_URL,
+                    json={"model": model_name, "prompt": "", "keep_alive": 0},
+                    timeout=10,
+                )
+                self.events.put(("log", f"[stop] Requested Ollama unload for {model_name}.\n"))
+            except Exception as exc:
+                self.events.put(("log", f"[stop] Could not unload {model_name}: {exc}\n"))
+
+    def clear_in_progress_temp_files(self) -> None:
+        """Atomic checkpoint writes (write-to-.tmp, then rename) mean a
+        killed process can never leave a half-written checkpoint - the
+        finished file either exists or it doesn't. The only possible
+        leftover is a .tmp that was written but not yet renamed; clean
+        those up so a stray file doesn't sit in the folder."""
+        removed = []
+        for pattern in ("checkpoint_*.json.tmp", "pipeline_stats.json.tmp"):
+            for path in self.target_folder.glob(pattern):
+                try:
+                    path.unlink()
+                    removed.append(path.name)
+                except OSError:
+                    pass
+        if removed:
+            self.events.put(("log", f"[stop] Removed in-progress temp file(s): {', '.join(removed)}\n"))
+
+    def determine_last_completed_step(self) -> str:
+        last_done_label = "none yet"
+        for step in self.steps:
+            if step.expected_kind is None:
+                continue
+            if run_all_file_info(self.target_folder, self.base_name, step.expected_kind)[0] is not None:
+                last_done_label = step.label
+        return last_done_label
+
+    def stop(self) -> None:
+        if self.stop_requested:
+            return  # already stopping, ignore extra clicks
+        self.stop_requested = True
+        self.view.stop_label("STOPPING...")
+        self.events.put(("log", "\n--- STOP requested ---\n"))
+
+        def stop_worker() -> None:
+            # Background thread so a slow taskkill or unresponsive Ollama
+            # can't freeze the GUI - cross-thread comms go through the
+            # events queue, same as the main worker() thread.
+            self.kill_process_tree(self.process)
+            self.unload_ollama_models_now()
+            self.clear_in_progress_temp_files()
+
+            last_done = self.determine_last_completed_step()
+            stop_info = {
+                "stopped_at": datetime.now().isoformat(timespec="seconds"),
+                "last_completed_step": last_done,
+            }
+            try:
+                with open(self.target_folder / "last_stop_state.json", "w", encoding="utf-8") as f:
+                    json.dump(stop_info, f, indent=2)
+                self.events.put(("log", f"[stop] Logged last_stop_state.json (last completed: {last_done}).\n"))
+            except Exception as exc:
+                self.events.put(("log", f"[stop] Could not write last_stop_state.json: {exc}\n"))
+
+            self.events.put(("stopped", last_done))
+
+        threading.Thread(target=stop_worker, daemon=True).start()
+
+    def worker(self) -> None:
+        for index, step in enumerate(self.steps):
+            if not self.run_step_process(index, step):
+                return
+        self.events.put(("complete", "All steps completed successfully."))
+
+    def pump(self) -> None:
+        """Apply what the worker reported so far. The window calls this from one thread."""
+        processed = 0
+        while processed < 300:
+            try:
+                kind, payload = self.events.get_nowait()
+            except queue.Empty:
+                break
+            processed += 1
+            if kind == "status":
+                index, value = payload
+                self.set_step_status(index, value)
+                if value == "Running":
+                    self.open_step_log(index)
+                elif value in {"Done", "Failed", "Stopped", "Skipped"}:
+                    self.close_step_log()
+                self.append_log(
+                    f"[STATUS] {self.steps[index].label}: {value}\n",
+                    "success" if value in {"Done", "Skipped"} else _console_log_tag(value),
+                )
+            elif kind == "detail":
+                index, message = payload
+                self.update_step_detail(index, str(message))
+            elif kind == "ollama_unavailable":
+                title = "Hosted API is not ready" if LLM_BACKEND == "api" else "Ollama is not running"
+                self.view.warn(title, str(payload))
+            elif kind == "output":
+                index, line = payload
+                self.append_log(line)
+                self.write_step_log(index, line)
+                self.update_step_from_output(index, line)
+            elif kind == "log":
+                self.append_log(payload)
+            elif kind == "progress":
+                pass  # the pipeline map itself is the progress display
+            elif kind == "failed":
+                self.exit_code = 1
+                self.box_mode = "failed"
+                index = self.box_step if self.box_step is not None else 0
+                code, _state = self._active_mini(index)
+                name = dict(_mini_stages_for_step(index, self.target_folder)).get(code, "")
+                self.set_status_box(
+                    f"STEP {index + 1}: {self._short_label(index).upper()}",
+                    code.upper(), name.upper(), "FAILED", GUI_PURE_RED, str(payload),
+                    show_github=True,
+                )
+                self.append_log(f"\nERROR: {payload}\n", "failure")
+                self.view.stop_label("STOPPED", GUI_PURE_RED)
+            elif kind == "stopped":
+                self.box_mode = "stopped"
+                last_done = payload
+                self.set_status_box(
+                    "STOPPED BY USER", "", "", "STOPPED", GUI_ORANGE,
+                    f"Last fully completed step: {last_done}. "
+                    "Run Run_Pog_Engine.bat again to continue from there.",
+                )
+                unload_note = "" if LLM_BACKEND == "api" else "Ollama models unloaded. "
+                self.append_log(
+                    f"\nStopped by user. Last fully completed step: {last_done}.\n"
+                    f"{unload_note}Run Run_Pog_Engine.bat again to continue.\n",
+                    "warning",
+                )
+                self.view.stop_label("STOPPED", GUI_ORANGE)
+            elif kind == "sleep_cancelled":
+                self.box_mode = "sleep-cancelled"
+                self.set_status_box(
+                    "ALL STEP FINISHED", "", "", "DONE", GUI_NEON_GREEN,
+                    "Auto-sleep cancelled by mouse/keyboard activity.",
+                )
+                self.append_log(
+                    "[sleep] Input detected during the countdown - auto-sleep cancelled.\n",
+                    "warning",
+                )
+            elif kind == "complete":
+                self.box_mode = "finished"
+                status_message = str(payload)
+                if AUTO_SLEEP_AFTER_PIPELINE:
+                    status_message += f" PC will go to sleep in {AUTO_SLEEP_DELAY_SECONDS}s (input cancels it)."
+                self.set_status_box(
+                    "ALL STEP FINISHED", "", "", "DONE", GUI_NEON_GREEN,
+                    (
+                        "POG ENGINE HAS FINISHED ALL STEPS"
+                        if not AUTO_SLEEP_AFTER_PIPELINE
+                        else status_message
+                    ),
+                )
+                self.append_log(f"\n{status_message}\n", "success")
+                self.write_run_log(f"[PROGRESS] {len(self.steps)}/{len(self.steps)}\n")
+                self.view.stop_label("FINISHED", GUI_NEON_GREEN)
+                if AUTO_SLEEP_AFTER_PIPELINE:
+                    self.append_log(
+                        f"[sleep] Auto-sleep is enabled; suspending Windows in "
+                        f"{AUTO_SLEEP_DELAY_SECONDS}s unless you move the mouse or type.\n",
+                        "success",
+                    )
+                    threading.Thread(target=self.request_system_sleep, daemon=True).start()
+
+
+def run_all_tk(run: PipelineRun) -> int:
+    """The classic tkinter window for a PipelineRun.
 
     Visuals follow the GUI REDESIGN CONCEPT: state-colored cells on black
     (neon done / progress green working / pure red failed / dark red waiting),
@@ -2543,8 +3509,18 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
     tooltips and outlines, and a gallery that yields to a screen-saver button
     when the window is not maximized.
     """
-    target_folder = target_folder.resolve()
-    steps = build_run_all_steps(target_folder, base_name)
+    # State owned by the run; drawing below only reads it.
+    target_folder = run.target_folder
+    base_name = run.base_name
+    steps = run.steps
+    step_state = run.step_state
+    mini_state = run.mini_state
+    mini_detail = run.mini_detail
+    sync_state = run.sync_state
+    step_runtime = run.step_runtime
+    route_name = run.route_name
+    _short_label = run._short_label
+    _mini_key = run._mini_key
 
     import tkinter as tk
     import tkinter.font as tkfont
@@ -2558,72 +3534,6 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
         ImageFilter = None
         ImageTk = None
 
-    events: queue.Queue[tuple[str, object]] = queue.Queue()
-    exit_code = {"value": 0}
-    run_id = f"{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}"
-    run_log_path = make_step6_log_path(target_folder)
-    run_log = run_log_path.open("w", encoding="utf-8", buffering=1)
-    run_log_closed = {"value": False}
-    run_log.write("Step 6 run log\n")
-    run_log.write(f"Pog Engine: {RUN_ALL_VERSION}\n")
-    run_log.write(f"Started: {datetime.now().isoformat(timespec='seconds')}\n")
-    run_log.write(f"Run ID: {run_id}\n")
-    run_log.write(f"Folder: {target_folder}\n")
-    run_log.write(f"Base name: {base_name}\n\n")
-
-    # Stop-button state: current step's subprocess (so Stop can kill it),
-    # whether a stop was requested (so a killed step reports "Stopped" not
-    # "Failed"), and the last fully-completed step for the status bar.
-    current_process: dict[str, subprocess.Popen | None] = {"popen": None}
-    stop_requested = {"value": False}
-
-    # Per-step logs: steps 1-4 each get their own log file inside their step
-    # folder, fed from the captured subprocess output while that step runs
-    # (the combined step6_run_*.log stays at the VOD root; step 5 writes its
-    # own per-sub-stage logs).
-    step_log_file: dict = {"handle": None, "index": None}
-
-    def open_step_log(index: int) -> None:
-        close_step_log()
-        log_path = step_subdir(target_folder, index + 1) / f"log_step{index + 1}.txt"
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        step_log_file["handle"] = open(log_path, "a", encoding="utf-8")
-        step_log_file["handle"].write(
-            f"\n{'=' * 60}\nRun started: {datetime.now().isoformat(timespec='seconds')}\n{'=' * 60}\n"
-        )
-        step_log_file["index"] = index
-
-    def close_step_log() -> None:
-        handle = step_log_file["handle"]
-        if handle is not None:
-            try:
-                handle.close()
-            except Exception:
-                pass
-        step_log_file["handle"] = None
-        step_log_file["index"] = None
-
-    def write_step_log(index: int, line: str) -> None:
-        handle = step_log_file["handle"]
-        if handle is not None and step_log_file["index"] == index:
-            try:
-                handle.write(line)
-                handle.flush()
-            except Exception:
-                pass
-
-    def write_run_log(text: str) -> None:
-        if run_log_closed["value"]:
-            return
-        run_log.write(text)
-        run_log.flush()
-
-    def close_run_log() -> None:
-        if run_log_closed["value"]:
-            return
-        run_log.write(f"\nClosed: {datetime.now():%Y-%m-%d %H:%M:%S}\n")
-        run_log.close()
-        run_log_closed["value"] = True
 
     # ------------------------------------------------------------------ fonts
     root = tk.Tk()
@@ -2661,34 +3571,7 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
     # ------------------------------------------------------------- run state
     # Terminal box modes ("finished" / "failed" / "stopped") freeze the status
     # panel so late mini events can't overwrite them.
-    box_mode = {"value": "live"}  # live | finished | failed | stopped | sleep-cancelled
-    current_box_step = {"index": None}
 
-    step_state: list[str] = ["Waiting"] * len(steps)
-    mini_state: dict[tuple[int, str], str] = {}
-    mini_detail: dict[tuple[int, str], str] = {}
-    sync_state: list[str] = [GUI_PROGRESS_RED] * (len(steps) - 1)
-    finish_lit = {"value": False}
-    step_runtime: list[dict[str, str]] = []
-
-    is_single_track = _vod_is_single_track(target_folder) is True
-    route_name = "TWITCH VOD" if is_single_track else "LOCAL VOD"
-
-    for index, _step in enumerate(steps):
-        process_detail, model_detail = _step_model_details(index, target_folder)
-        step_runtime.append(
-            {
-                "task": "",
-                "model": model_detail,
-                "message": process_detail,
-                "next": _initial_next_detail(index, target_folder),
-                "stage": "",
-            }
-        )
-        for position, (code, _name) in enumerate(_mini_stages_for_step(index, target_folder)):
-            mini_state[(index, code)] = "Waiting"
-            waiting_for = f"Waiting for Step {index + 1}" if position == 0 else f"Waiting for {_mini_stages_for_step(index, target_folder)[position - 1][0]}"
-            mini_detail[(index, code)] = waiting_for
 
     # ---------------------------------------------------------------- layout
     main_frame = tk.Frame(root, bg=GUI_BG, padx=16, pady=10)
@@ -2845,17 +3728,12 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
     glow_clock = {"phase": 0, "running": False}
     intro_done = {"value": False}
 
-    def _short_label(index: int) -> str:
-        raw = steps[index].label
-        return raw.split(". ", 1)[1] if ". " in raw else raw
 
     def _text_color_for_fill(fill: str) -> str:
         # Concept close-ups: bar text stays black in EVERY state (neon, both
         # greens, both reds); mini code labels are orange and live outside.
         return GUI_TEXT_DARK
 
-    def _mini_key(index: int, code: str) -> str:
-        return f"mini:{index}:{code}"
 
     def _ribbon(x: float, y: float, w: float, h: float, cap: float, mirror: bool = False) -> list[tuple[float, float]]:
         """Mini cell from the concept close-ups: a diagonal ribbon with
@@ -3156,7 +4034,7 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
 
         # ---- finish bar
         key = "finish"
-        color = GUI_NEON_GREEN if finish_lit["value"] else GUI_PROGRESS_RED
+        color = GUI_NEON_GREEN if run.finish_lit else GUI_PROGRESS_RED
         map_ids[key] = map_canvas.create_rectangle(
             finish_left, y_finish_top, finish_left + finish_w, y_finish_top + finish_h,
             fill=GUI_BG if dimmed else color, outline="", tags=(key, "hover"),
@@ -3202,7 +4080,7 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
             if state == "Running":
                 return _running_fill()
             return state
-        return GUI_NEON_GREEN if finish_lit["value"] else GUI_PROGRESS_RED
+        return GUI_NEON_GREEN if run.finish_lit else GUI_PROGRESS_RED
 
     def _glow_sprite(kind: str, w: float, h: float, color: str, phase: int, mirror: bool, state_tag: str = "done"):
         """Blurred RGBA glow halo in the cell's own silhouette, cached per
@@ -3306,7 +4184,7 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
                 else "Waiting"
             )
         else:
-            state = "Done" if finish_lit["value"] else "Waiting"
+            state = "Done" if run.finish_lit else "Waiting"
         return {"Running": "run", "Failed": "fail", "Stopped": "stop"}.get(state, "done")
 
     def _glow_color_for(key: str) -> str:
@@ -3554,7 +4432,7 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
                 ),
             ]
             return "HANDOFF", lines
-        lit = finish_lit["value"]
+        lit = run.finish_lit
         lines = [
             ("POG ENGINE FINISH", GUI_ORANGE),
             ("LIT" if lit else "WAITING", GUI_NEON_GREEN if lit else GUI_WHITE),
@@ -3642,46 +4520,11 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
             text="Please check the log and raise an issue on GitHub" if show_github else ""
         )
 
-    def _active_mini(index: int) -> tuple[str, str]:
-        """The mini cell that represents this step right now (running first,
-        then the most significant non-waiting state, then simply the first)."""
-        codes = _mini_stages_for_step(index, target_folder)
-        for phase in ("Running", "Failed", "Stopped", "Done", "Skipped"):
-            for code, _name in codes:
-                if mini_state.get((index, code)) == phase:
-                    return code, phase
-        return codes[0][0], "Waiting"
-
-    def refresh_status_box() -> None:
-        if box_mode["value"] != "live":
-            return
-        index = current_box_step["index"]
-        if index is None:
-            set_status_box("STANDBY", "", "", "", GUI_WHITE, "Warming up the pipeline...")
-            return
-        code, state = _active_mini(index)
-        name = dict(_mini_stages_for_step(index, target_folder)).get(code, "")
-        state_words = {
-            "Waiting": "WAITING", "Running": "WORKING", "Done": "DONE",
-            "Skipped": "DONE", "Failed": "FAILED", "Stopped": "STOPPED",
-        }
-        runtime = step_runtime[index]
-        detail = runtime["message"] or runtime["task"] or ""
-        if len(detail) > 220:
-            detail = detail[:217] + "..."
-        set_status_box(
-            f"STEP {index + 1}: {_short_label(index).upper()}",
-            code.upper(), name.upper(),
-            state_words.get(state, state.upper()),
-            GUI_STATE_COLORS.get(state, GUI_WHITE),
-            detail,
-            show_github=(state == "Failed"),
-        )
 
     # ------------------------------------------------------------ the console
     console_line_count = {"value": 0}
 
-    def append_log(text: str, tag: str | None = None) -> None:
+    def show_log(text: str, tag: str | None = None) -> None:
         console_line_count["value"] += text.count("\n") or 1
         if console_line_count["value"] == 1 or console_line_count["value"] % 25 == 0:
             console_title_label.configure(text=f" LIVE CONSOLE: {console_line_count['value']:,} LINES ")
@@ -3689,7 +4532,6 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
         log_box.insert("end", text, tag or _console_log_tag(text))
         log_box.see("end")
         log_box.configure(state="disabled")
-        write_run_log(text)
 
     # ------------------------------------------------------------ the gallery
     gallery_paths = gallery_image_paths()
@@ -3895,781 +4737,9 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
 
     root.bind("<Configure>", on_root_resize)
 
-    # ---------------------------------------------------- step / mini plumbing
-    def set_mini_stage(index: int, code: str, status: str, detail: str) -> None:
-        key = (index, code)
-        if key not in mini_state:
-            return
-        mini_state[key] = status
-        if detail:
-            mini_detail[key] = detail
-        _paint_cell(_mini_key(index, code))
 
-    def set_step_mini(index: int, code: str, status: str, detail: str) -> None:
-        stage_names = dict(_mini_stages_for_step(index, target_folder))
-        if code not in stage_names:
-            return
-        step_runtime[index]["stage"] = f"{code}. {stage_names[code]}"
-        set_mini_stage(index, code, status, detail)
-        if step_state[index] == "Running":
-            current_box_step["index"] = index
-            refresh_status_box()
+    stop_button.configure(command=run.stop)
 
-    def set_all_step_minis(index: int, status: str, detail: str) -> None:
-        for code, _name in _mini_stages_for_step(index, target_folder):
-            set_step_mini(index, code, status, detail)
-
-    def begin_step_minis(index: int) -> None:
-        first_code, _name = _mini_stages_for_step(index, target_folder)[0]
-        set_step_mini(index, first_code, "Running", "Starting mini-process")
-
-    def _mark_active_mini(index: int, status: str) -> None:
-        """On a big-step failure/stop, push that state onto the live mini cell."""
-        codes = _mini_stages_for_step(index, target_folder)
-        target = None
-        for code, _name in codes:
-            if mini_state.get((index, code)) == "Running":
-                target = code
-                break
-        if target is None:
-            for code, _name in codes:
-                if mini_state.get((index, code)) not in {"Waiting", "Done", "Skipped"}:
-                    target = code
-                    break
-        if target is not None:
-            set_mini_stage(index, target, status, status.upper())
-
-    def set_step_status(index: int, value: str) -> None:
-        step_state[index] = value
-        if value == "Running":
-            begin_step_minis(index)
-        elif value in {"Done", "Skipped"}:
-            set_all_step_minis(index, value, "Big-step output is ready")
-            step_runtime[index]["next"] = ""
-        elif value == "Failed":
-            _mark_active_mini(index, "Failed")
-        elif value == "Stopped":
-            _mark_active_mini(index, "Stopped")
-        update_syncs()
-        update_finish()
-        current_box_step["index"] = index
-        _paint_cell(f"st:{index}")
-        refresh_status_box()
-
-    def update_syncs() -> None:
-        """SYNC:j lights when step j finished and step j+1 started (concept rule).
-        While step j+1 is still running, the lit sync cycles green-to-green
-        like the in-progress mini cells; it settles solid neon when that step
-        finishes."""
-        for j in range(len(steps) - 1):
-            prev_done = step_state[j] in {"Done", "Skipped"}
-            next_started = step_state[j + 1] in {"Running", "Done", "Skipped", "Failed", "Stopped"}
-            if not (prev_done and next_started):
-                new_state = GUI_PROGRESS_RED
-            elif step_state[j + 1] == "Running":
-                new_state = "Running"
-            else:
-                new_state = GUI_NEON_GREEN
-            if new_state != sync_state[j]:
-                sync_state[j] = new_state
-                _paint_cell(f"sync:{j}")
-
-    def update_finish() -> None:
-        lit = all(state in {"Done", "Skipped"} for state in step_state)
-        if lit != finish_lit["value"]:
-            finish_lit["value"] = lit
-            _paint_cell("finish")
-
-    def update_step_detail(index: int, message: str) -> None:
-        step_runtime[index]["message"] = message
-        if current_box_step["index"] == index:
-            refresh_status_box()
-
-    def render_step_detail(index: int) -> None:
-        if current_box_step["index"] == index:
-            refresh_status_box()
-
-    def update_step_from_output(index: int, raw_line: str) -> None:
-        line = _strip_console_ansi(raw_line)
-        if not line:
-            return
-        lowered = line.casefold()
-        state = step_runtime[index]
-
-        if index == 0:
-            if _vod_is_single_track(target_folder) is True:
-                if "step 1a: extracting full mix" in lowered:
-                    state["next"] = "Next: Split the full mix into Demucs input chunks"
-                    set_step_mini(index, "1a", "Running", line[:120])
-                elif "step 1b/1c:" in lowered:
-                    state["next"] = "Next: Run Demucs on every saved input chunk"
-                    set_step_mini(index, "1a", "Done", "Full mixed audio extracted")
-                    set_step_mini(index, "1b", "Running", line[:120])
-                elif "extracting demucs chunk" in lowered:
-                    state["next"] = "Next: Finish preparing Demucs input chunks"
-                    set_step_mini(index, "1b", "Running", line[:120])
-                elif "demucs input chunks ready" in lowered:
-                    state["next"] = "Next: Separate each Demucs input chunk"
-                    set_step_mini(index, "1b", "Done", "Demucs input chunks and manifest saved")
-                    set_step_mini(index, "1c", "Running", "Starting per-chunk Demucs separation")
-                elif "running:" in lowered and "demucs" in lowered:
-                    set_step_mini(index, "1c", "Running", line[:120])
-                elif "mic chunks ready" in lowered:
-                    state["next"] = "Next: Combine separated mic chunks"
-                    set_step_mini(index, "1c", "Done", "Every input chunk separated")
-                    set_step_mini(index, "1d", "Done", "Separated mic chunks and manifest saved")
-                elif "combined separated mic audio" in lowered:
-                    state["next"] = "Next: Render the final 16 kHz mono mic track"
-                    set_step_mini(index, "1e", "Done", "Separated mic chunks combined")
-                elif "saved rendered voice track" in lowered:
-                    state["next"] = "Next: Prepare the Whisper chunk set"
-                    set_step_mini(index, "1f", "Done", "Rendered 16 kHz mono mic WAV saved")
-                elif "preparing " in lowered:
-                    state["next"] = "Next: Finish saving the Whisper chunk set"
-                    set_step_mini(index, "1g", "Running", line[:120])
-                elif "finished preparing " in lowered:
-                    state["next"] = ""
-                    set_step_mini(index, "1g", "Done", "Whisper chunks and timing manifest saved")
-                elif "done! rendered mic audio and saved whisper chunks" in lowered:
-                    state["next"] = ""
-                    set_all_step_minis(index, "Done", "Rendered mic WAV and Whisper chunks ready")
-            else:
-                if "separate game/mic audio tracks" in lowered:
-                    state["next"] = "Next: Extract, then split and save all mic chunks"
-                    set_step_mini(index, "1a", "Running", "ffmpeg is extracting track 1")
-                elif "step 1a:" in lowered or "step 1a complete" in lowered:
-                    state["next"] = "Next: Split and save all mic chunks"
-                    set_step_mini(index, "1a", "Running", line[:120])
-                elif "step 1b/1c:" in lowered or "preparing " in lowered:
-                    state["next"] = "Next: Finish saving the chunk set"
-                    set_step_mini(index, "1a", "Done", "Mic audio extraction complete")
-                    set_step_mini(index, "1b", "Running", line[:120])
-                elif "extracting chunk" in lowered or "using preserved audio chunk:" in lowered:
-                    set_step_mini(index, "1b", "Running", line[:120])
-                elif "finished preparing " in lowered:
-                    state["next"] = ""
-                    set_step_mini(index, "1a", "Done", "Mic audio extracted")
-                    set_step_mini(index, "1b", "Done", "All audio chunks split")
-                    set_step_mini(index, "1c", "Done", "Chunk files and timing manifest saved")
-                elif "done! mic audio and saved chunks" in lowered:
-                    state["next"] = ""
-                    set_all_step_minis(index, "Done", "Mic WAV and saved chunks ready")
-        elif index == 1:
-            if "transcribing " in lowered and "saved chunk(s)" in lowered:
-                state["next"] = "Next: Finish Whisper for every saved chunk"
-                set_step_mini(index, "2a", "Running", line[:120])
-            elif "running whisper for chunk" in lowered:
-                state["next"] = "Next: Process the next saved chunk"
-                set_step_mini(index, "2a", "Running", line[:120])
-            elif "all chunk srts finished" in lowered:
-                state["next"] = "Next: Stitch all chunk SRTs"
-                set_step_mini(index, "2a", "Done", "Every chunk SRT completed")
-                set_step_mini(index, "2b", "Running", "Combining shifted timestamps")
-            elif "stitched " in lowered and "subtitle block" in lowered:
-                state["next"] = ""
-                set_step_mini(index, "2a", "Done", "Every chunk SRT completed")
-                set_step_mini(index, "2b", "Done", line[:120])
-        elif index == 2:
-            if "fixing srt" in lowered:
-                state["next"] = "Next: Repair timestamps and remove adjacent repeats"
-                set_step_mini(index, "3a", "Done", "SRT input loaded")
-                set_step_mini(index, "3b", "Running", "Checking timestamp order")
-            elif "removed " in lowered and "repeated" in lowered:
-                set_step_mini(index, "3b", "Done", "Timestamp pass complete")
-                set_step_mini(index, "3c", "Done", line[:120])
-            elif "fixed file saved" in lowered:
-                state["next"] = ""
-                set_all_step_minis(index, "Done", "Fixed SRT ready")
-        elif index == 3:
-            if "splitting srt" in lowered:
-                state["next"] = "Next: Regroup captions into transcript parts"
-                set_step_mini(index, "4a", "Done", "Fixed SRT input loaded")
-                set_step_mini(index, "4b", "Running", "Merging captions into thought blocks")
-            elif "created:" in lowered:
-                state["next"] = "Next: Write transcript_part files"
-                set_step_mini(index, "4b", "Done", "Thought blocks merged")
-                set_step_mini(index, "4c", "Done", "Time ranges assigned")
-                set_step_mini(index, "4d", "Running", "Writing transcript_part files")
-            elif "chunk length:" in lowered:
-                state["next"] = ""
-                set_all_step_minis(index, "Done", "Transcript parts ready")
-
-        if index == 1:
-            if "transcribing " in lowered and "saved chunk(s)" in lowered:
-                state["task"] = "Running Whisper once per saved chunk"
-                state["message"] = line[:220]
-            elif "running whisper for chunk" in lowered:
-                state["task"] = "Running fresh Whisper process for chunk"
-                state["message"] = line[:220]
-            elif "all chunk srts finished" in lowered:
-                state["task"] = "Stitching chunk transcripts"
-                state["message"] = line[:220]
-            elif "stitched " in lowered and "subtitle block" in lowered:
-                state["task"] = "Connected SRT timestamps written"
-                state["message"] = line[:220]
-
-        if index == 4:
-            for stage_label, stage_info in ANALYSIS_STAGE_DETAILS.items():
-                if stage_label.casefold() not in lowered:
-                    continue
-                state["stage"] = stage_label
-                code, _name = ANALYSIS_STAGE_BY_LABEL[stage_label.casefold()]
-                if "checkpoint already exists, skipping" in lowered:
-                    state["task"] = f"Finished earlier: {stage_info['task']}"
-                    state["message"] = "Checkpoint found; this mini-process resumed without rerunning."
-                    set_mini_stage(index, code, "Skipped", "Checkpoint reused")
-                else:
-                    state["task"] = f"Running mini-process: {stage_info['task']}"
-                    state["message"] = "Reading live analyzer output..."
-                    set_mini_stage(index, code, "Running", "Live output received")
-                state["model"] = stage_info["model"]
-                state["next"] = stage_info["next"]
-                break
-
-            if "stage finished in " in lowered and state["stage"]:
-                code, _name = ANALYSIS_STAGE_BY_LABEL[state["stage"].casefold()]
-                set_mini_stage(index, code, "Done", line[:74])
-            elif "speech emotion scoring" in lowered:
-                state["task"] = "Running mini-process: Emotion Scoring"
-                state["model"] = f"Model: {EMOTION_MODEL_ID}" if EMOTION_ENABLED else "Model: disabled by configuration"
-            elif "full-file audio scan" in lowered:
-                state["task"] = "Running mini-process: Audio Scan"
-                state["model"] = f"Title model when needed: {MODEL}"
-            elif "verifying " in lowered:
-                state["task"] = "Running mini-process: Verification"
-                state["model"] = f"Model: {JUDGE_LABEL}"
-            elif "running judge stage" in lowered or "judging in " in lowered:
-                state["task"] = "Running mini-process: Judging"
-                state["model"] = f"Model: {JUDGE_LABEL}"
-            elif "loading ollama model" in lowered or (
-                "ollama model" in lowered and " ready in " in lowered
-            ) or "llama-server model ready" in lowered:
-                # Cold model load; surface it on the active mini-process cell
-                # instead of looking like a silent hang.
-                if state["stage"]:
-                    mini_code, _mini_name = ANALYSIS_STAGE_BY_LABEL[state["stage"].casefold()]
-                    set_mini_stage(index, mini_code, "Running", line[:120])
-            elif "top " in lowered and " highlights saved" in lowered:
-                state["task"] = "Running mini-process: Export"
-                state["model"] = "Model: none"
-
-        model_match = re.search(
-            r"(?:^|(?<!VAD ))Model(?: metadata source)?:\s*(.+)",
-            line,
-            flags=re.IGNORECASE,
-        )
-        if model_match:
-            state["model"] = f"Loaded Model: {model_match.group(1).strip()}"
-
-        action_patterns = (
-            r"^Step \d+/\d+:",
-            r"^Transcribing ",
-            r"^Fixing ",
-            r"^Splitting ",
-            r"Analyzing transcript_part",
-            r"Generating titles for ",
-            r"Saved \d+ emotion score",
-            r"Response received in ",
-            r"^Found \d+ transcript part",
-            r"^Running judge stage",
-        )
-        if any(re.search(pattern, line, flags=re.IGNORECASE) for pattern in action_patterns):
-            state["task"] = line[:180]
-        elif "found output:" in lowered:
-            state["message"] = line[:220]
-        elif "stage finished in " in lowered:
-            state["message"] = line[:180]
-        elif line.startswith("[") and ("[" in line[1:] or "]" in line):
-            state["message"] = f"Latest: {line[:180]}"
-        render_step_detail(index)
-
-    # --------------------------------------------------------------- worker
-    def run_step_process(index: int, step: RunAllStep) -> bool:
-        step_started_perf = time.perf_counter()
-        step_started_at = datetime.now()
-        duration_recorded = False
-
-        def record_duration(
-            status: str,
-            *,
-            elapsed_override: float | None = None,
-            note: str = "",
-        ) -> None:
-            nonlocal duration_recorded
-            if duration_recorded:
-                return
-            finished_at = datetime.now()
-            elapsed = (
-                elapsed_override
-                if elapsed_override is not None
-                else time.perf_counter() - step_started_perf
-            )
-            record_big_step_duration(
-                run_id=run_id,
-                target_folder=target_folder,
-                step_number=index + 1,
-                step_label=step.label,
-                status=status,
-                duration_seconds=elapsed,
-                started_at=step_started_at,
-                finished_at=finished_at,
-            )
-            suffix = f" {note}" if note else ""
-            events.put(("log", f"[DURATION] {step.label}: {elapsed:.1f}s ({status}){suffix}\n"))
-            duration_recorded = True
-
-        step_path = target_folder / step.bat_name
-        if not step_path.exists():
-            record_duration("Failed")
-            events.put(("status", (index, "Failed")))
-            events.put(("failed", f"Missing step script: {step_path}"))
-            return False
-
-        if step.expected_kind is not None:
-            existing_output, _ = run_all_file_info(target_folder, base_name, step.expected_kind)
-            if existing_output is not None:
-                previous_duration = latest_completed_step_duration(target_folder, index + 1)
-                if previous_duration is None:
-                    record_duration("Skipped", note="no previous completed duration")
-                    previous_detail = "No previous completed duration was found."
-                else:
-                    record_duration(
-                        "Skipped",
-                        elapsed_override=previous_duration,
-                        note="reused previous completed duration",
-                    )
-                    previous_detail = f"Previous completed duration: {previous_duration:.1f}s."
-                events.put(("status", (index, "Skipped")))
-                events.put((
-                    "detail",
-                    (index, f"Output already exists: {existing_output}. {previous_detail}"),
-                ))
-                events.put(("log", f"\n--- {step.label} ---\n"))
-                events.put(("log", f"Skipping because output already exists: {existing_output}\n"))
-                events.put(("log", f"{previous_detail}\n"))
-                events.put(("progress", index + 1))
-                return True
-
-        if step.bat_name == "5_AnalyzeHighlights.bat":
-            judge_api = judge_uses_api()
-            if LLM_BACKEND == "llamacpp":
-                # Managed server: pipeline will start/stop llama-server itself and hot-swap
-                # GGUFs between discovery and judge. Just verify the GGUF files exist;
-                # don't require the server to already be running.
-                def _resolve_llama(role: str) -> str:
-                    if role == "discovery":
-                        p = (LLAMA_DISCOVERY_MODEL_PATH or "").strip()
-                        if p:
-                            return p
-                        return (LLAMA_MODEL_PATH or "").strip()
-                    p = (LLAMA_JUDGE_MODEL_PATH or "").strip()
-                    if p:
-                        return p
-                    p2 = (LLAMA_DISCOVERY_MODEL_PATH or "").strip()
-                    if p2:
-                        return p2
-                    return (LLAMA_MODEL_PATH or "").strip()
-                missing = []
-                seen_paths: set[str] = set()
-                for role in (("discovery",) if judge_api else ("discovery", "judge")):
-                    pp = _resolve_llama(role)
-                    if pp in seen_paths:
-                        continue
-                    seen_paths.add(pp)
-                    if not pp or not Path(pp).exists():
-                        missing.append((role, pp or "(empty)"))
-                if missing:
-                    msg_lines = "\n".join(f"  - {role}: {pp}" for role, pp in missing)
-                    message = f"llama.cpp GGUF not found for managed server:\n{msg_lines}\nSet LLAMA_DISCOVERY_MODEL_PATH / LLAMA_JUDGE_MODEL_PATH (or LLAMA_MODEL_PATH) in pipeline_config.py or the configurator."
-                    record_duration("Failed")
-                    events.put(("status", (index, "Failed")))
-                    events.put(("detail", (index, "GGUF missing - cannot start managed llama-server.")))
-                    events.put(("log", f"\n--- {step.label} ---\n{message}\n"))
-                    events.put(("ollama_unavailable", message))
-                    events.put(("failed", message))
-                    return False
-            elif LLM_BACKEND == "api":
-                # Hosted API: only free checks (address, model, key). Imported
-                # here so the local backends never depend on llm_api.py.
-                try:
-                    import llm_api
-                except ImportError as exc:
-                    message = f"Could not load llm_api.py for the hosted API: {exc}\nRun Update_PogEngine.bat --force to restore it."
-                else:
-                    message = None
-                    if judge_api:
-                        message = llm_api.readiness_problem(API_BASE_URL, MODEL)
-                        if not message:
-                            message = llm_api.readiness_problem(
-                                JUDGE_API_BASE_URL, JUDGE_API_MODEL, probe=False,
-                                key_env=getattr(llm_api, "JUDGE_KEY_ENV", "POG_JUDGE_API_KEY"),
-                                url_name="JUDGE_API_BASE_URL", model_name="JUDGE_API_MODEL")
-                    else:
-                        for model_name in dict.fromkeys((MODEL, JUDGE_MODEL)):
-                            message = llm_api.readiness_problem(API_BASE_URL, model_name)
-                            if message:
-                                break
-                if message:
-                    record_duration("Failed")
-                    events.put(("status", (index, "Failed")))
-                    events.put(("detail", (index, "The hosted API must be ready before Step 5 can start.")))
-                    events.put(("log", f"\n--- {step.label} ---\n{message}\n"))
-                    events.put(("ollama_unavailable", message))
-                    events.put(("failed", message))
-                    return False
-            else:
-                base_url = ollama_base_url(OLLAMA_URL)
-                if not ollama_is_reachable(base_url):
-                    message = ollama_not_ready_message(base_url)
-                    record_duration("Failed")
-                    events.put(("status", (index, "Failed")))
-                    events.put(("detail", (index, "Ollama must be running before Step 5 can start.")))
-                    events.put(("log", f"\n--- {step.label} ---\n{message}\n"))
-                    events.put(("ollama_unavailable", message))
-                    events.put(("failed", message))
-                    return False
-
-            if LLM_BACKEND != "api" and judge_api:
-                try:
-                    import llm_api
-                except ImportError as exc:
-                    message = f"Could not load llm_api.py for the judge API: {exc}\nRun Update_PogEngine.bat --force to restore it."
-                else:
-                    message = llm_api.readiness_problem(
-                        JUDGE_API_BASE_URL, JUDGE_API_MODEL,
-                        key_env=getattr(llm_api, "JUDGE_KEY_ENV", "POG_JUDGE_API_KEY"),
-                        url_name="JUDGE_API_BASE_URL", model_name="JUDGE_API_MODEL")
-                if message:
-                    record_duration("Failed")
-                    events.put(("status", (index, "Failed")))
-                    events.put(("detail", (index, "The judge API must be ready before Step 5 can start.")))
-                    events.put(("log", f"\n--- {step.label} ---\n{message}\n"))
-                    events.put(("ollama_unavailable", message))
-                    events.put(("failed", message))
-                    return False
-
-        events.put(("status", (index, "Running")))
-        events.put(("detail", (index, f"Started {step.bat_name}; waiting for its live output.")))
-        events.put(("log", f"\n--- {step.label} ---\n"))
-
-        args: list[str] = []
-        if step.input_kind is not None:
-            input_path, input_description = run_all_file_info(target_folder, base_name, step.input_kind)
-            if input_path is None:
-                record_duration("Failed")
-                events.put(("status", (index, "Failed")))
-                events.put(("failed", f"{step.label} could not find input file:\n{input_description}"))
-                return False
-            events.put(("detail", (index, f"Input: {input_path}\nRunning: {step.bat_name}")))
-            events.put(("log", f"Using input: {input_path}\n"))
-            if step.pass_input:
-                args.append(str(input_path))
-
-        command = ["cmd.exe", "/d", "/c", "call", str(step_path), *args]
-        env = os.environ.copy()
-        env["RUN_ALL"] = "1"
-        # Keep every child Python process line-buffered even when the GUI is
-        # launched with pythonw and the batch process has no console window.
-        env["PYTHONUNBUFFERED"] = "1"
-        events.put(("detail", (index, f"Subprocess: {step.bat_name}\nCommand started; live output is being forwarded below.")))
-        events.put(("log", f"[LIVE] Starting subprocess: {' '.join(command)}\n"))
-
-        try:
-            process = subprocess.Popen(
-                command,
-                cwd=target_folder,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except Exception as exc:
-            record_duration("Failed")
-            events.put(("status", (index, "Failed")))
-            events.put(("failed", f"{step.label} could not start: {exc}"))
-            return False
-        current_process["popen"] = process
-        assert process.stdout is not None
-        try:
-            while True:
-                line = process.stdout.readline()
-                if line:
-                    events.put(("output", (index, line)))
-                    continue
-                if process.poll() is not None:
-                    break
-                time.sleep(0.01)
-        finally:
-            process.stdout.close()
-
-        return_code = process.wait()
-        current_process["popen"] = None
-
-        if stop_requested["value"]:
-            record_duration("Stopped")
-            events.put(("status", (index, "Stopped")))
-            return False
-
-        if return_code:
-            record_duration("Failed")
-            events.put(("status", (index, "Failed")))
-            events.put(("failed", f"{step.label} failed with exit code {return_code}."))
-            return False
-
-        if step.expected_kind is not None:
-            expected_output, expected_description = run_all_file_info(
-                target_folder, base_name, step.expected_kind
-            )
-            if expected_output is None:
-                record_duration("Failed")
-                events.put(("status", (index, "Failed")))
-                events.put(("failed", f"{step.label} did not create expected file:\n{expected_description}"))
-                return False
-            events.put(("detail", (index, f"Output verified: {expected_output}")))
-            events.put(("log", f"Found output: {expected_output}\n"))
-
-        record_duration("Done")
-        events.put(("status", (index, "Done")))
-        events.put(("progress", index + 1))
-        return True
-
-    def kill_process_tree(process: subprocess.Popen | None) -> None:
-        if process is None or process.poll() is not None:
-            return  # nothing running, or it already exited on its own
-        try:
-            # taskkill /T kills the whole tree, not just cmd.exe - Popen.
-            # terminate() alone only signals cmd.exe, which won't reliably
-            # take python.exe (and whatever it's waiting on) down with it.
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
-                capture_output=True, timeout=15,
-            )
-            events.put(("log", f"[stop] Killed process tree (PID {process.pid}).\n"))
-        except Exception as exc:
-            events.put(("log", f"[stop] taskkill failed: {exc}\n"))
-
-    def request_system_sleep() -> None:
-        """Put Windows to sleep after a successful, opted-in pipeline run.
-
-        Waits AUTO_SLEEP_DELAY_SECONDS first. Any mouse movement or
-        keystroke during that countdown cancels the sleep entirely, so an
-        actively used PC stays awake and the GUI returns to its Done state.
-        """
-        delay_seconds = max(0, int(AUTO_SLEEP_DELAY_SECONDS))
-        if delay_seconds > 0:
-            events.put((
-                "log",
-                f"[sleep] PC will sleep in {delay_seconds}s. "
-                "Move the mouse or press any key to cancel.\n",
-            ))
-            start_tick = _last_input_tick()
-            deadline = time.monotonic() + delay_seconds
-            while time.monotonic() < deadline:
-                tick = _last_input_tick()
-                if (
-                    start_tick is not None
-                    and tick is not None
-                    and ((tick - start_tick) & 0xFFFFFFFF) != 0
-                ):
-                    events.put(("sleep_cancelled", None))
-                    return
-                time.sleep(0.5)
-        try:
-            import ctypes
-
-            set_suspend_state = ctypes.windll.powrprof.SetSuspendState
-            set_suspend_state.argtypes = [ctypes.c_bool, ctypes.c_bool, ctypes.c_bool]
-            set_suspend_state.restype = ctypes.c_bool
-            if not set_suspend_state(False, False, False):
-                raise OSError("SetSuspendState returned FALSE")
-        except Exception as exc:
-            events.put(("log", f"[sleep] Could not put the PC to sleep: {exc}\n"))
-
-    def unload_ollama_models_now() -> None:
-        if LLM_BACKEND == "llamacpp":
-            events.put(("log", "[stop] llama-server keeps model resident (llamacpp backend - no unload).\n"))
-            return
-        if LLM_BACKEND == "api":
-            events.put(("log", "[stop] Hosted API backend - no local model to unload.\n"))
-            return
-        for model_name in ((MODEL,) if judge_uses_api() else (MODEL, JUDGE_MODEL)):
-            try:
-                requests.post(
-                    OLLAMA_URL,
-                    json={"model": model_name, "prompt": "", "keep_alive": 0},
-                    timeout=10,
-                )
-                events.put(("log", f"[stop] Requested Ollama unload for {model_name}.\n"))
-            except Exception as exc:
-                events.put(("log", f"[stop] Could not unload {model_name}: {exc}\n"))
-
-    def clear_in_progress_temp_files() -> None:
-        """Atomic checkpoint writes (write-to-.tmp, then rename) mean a
-        killed process can never leave a half-written checkpoint - the
-        finished file either exists or it doesn't. The only possible
-        leftover is a .tmp that was written but not yet renamed; clean
-        those up so a stray file doesn't sit in the folder."""
-        removed = []
-        for pattern in ("checkpoint_*.json.tmp", "pipeline_stats.json.tmp"):
-            for path in target_folder.glob(pattern):
-                try:
-                    path.unlink()
-                    removed.append(path.name)
-                except OSError:
-                    pass
-        if removed:
-            events.put(("log", f"[stop] Removed in-progress temp file(s): {', '.join(removed)}\n"))
-
-    def determine_last_completed_step() -> str:
-        last_done_label = "none yet"
-        for step in steps:
-            if step.expected_kind is None:
-                continue
-            if run_all_file_info(target_folder, base_name, step.expected_kind)[0] is not None:
-                last_done_label = step.label
-        return last_done_label
-
-    def on_stop_clicked() -> None:
-        if stop_requested["value"]:
-            return  # already stopping, ignore extra clicks
-        stop_requested["value"] = True
-        _disable_stop("STOPPING...")
-        events.put(("log", "\n--- STOP requested ---\n"))
-
-        def stop_worker() -> None:
-            # Background thread so a slow taskkill or unresponsive Ollama
-            # can't freeze the GUI - cross-thread comms go through the
-            # events queue, same as the main worker() thread.
-            kill_process_tree(current_process["popen"])
-            unload_ollama_models_now()
-            clear_in_progress_temp_files()
-
-            last_done = determine_last_completed_step()
-            stop_info = {
-                "stopped_at": datetime.now().isoformat(timespec="seconds"),
-                "last_completed_step": last_done,
-            }
-            try:
-                with open(target_folder / "last_stop_state.json", "w", encoding="utf-8") as f:
-                    json.dump(stop_info, f, indent=2)
-                events.put(("log", f"[stop] Logged last_stop_state.json (last completed: {last_done}).\n"))
-            except Exception as exc:
-                events.put(("log", f"[stop] Could not write last_stop_state.json: {exc}\n"))
-
-            events.put(("stopped", last_done))
-
-        threading.Thread(target=stop_worker, daemon=True).start()
-
-    stop_button.configure(command=on_stop_clicked)
-
-    def worker() -> None:
-        for index, step in enumerate(steps):
-            if not run_step_process(index, step):
-                return
-        events.put(("complete", "All steps completed successfully."))
-
-    # --------------------------------------------------------- event draining
-    def drain_events() -> None:
-        processed = 0
-        while processed < 300:
-            try:
-                kind, payload = events.get_nowait()
-            except queue.Empty:
-                break
-            processed += 1
-            if kind == "status":
-                index, value = payload
-                set_step_status(index, value)
-                if value == "Running":
-                    open_step_log(index)
-                elif value in {"Done", "Failed", "Stopped", "Skipped"}:
-                    close_step_log()
-                append_log(
-                    f"[STATUS] {steps[index].label}: {value}\n",
-                    "success" if value in {"Done", "Skipped"} else _console_log_tag(value),
-                )
-            elif kind == "detail":
-                index, message = payload
-                update_step_detail(index, str(message))
-            elif kind == "ollama_unavailable":
-                title = "Hosted API is not ready" if LLM_BACKEND == "api" else "Ollama is not running"
-                messagebox.showwarning(title, str(payload), parent=root)
-            elif kind == "output":
-                index, line = payload
-                append_log(line)
-                write_step_log(index, line)
-                update_step_from_output(index, line)
-            elif kind == "log":
-                append_log(payload)
-            elif kind == "progress":
-                pass  # the pipeline map itself is the progress display
-            elif kind == "failed":
-                exit_code["value"] = 1
-                box_mode["value"] = "failed"
-                index = current_box_step["index"] if current_box_step["index"] is not None else 0
-                code, _state = _active_mini(index)
-                name = dict(_mini_stages_for_step(index, target_folder)).get(code, "")
-                set_status_box(
-                    f"STEP {index + 1}: {_short_label(index).upper()}",
-                    code.upper(), name.upper(), "FAILED", GUI_PURE_RED, str(payload),
-                    show_github=True,
-                )
-                append_log(f"\nERROR: {payload}\n", "failure")
-                _disable_stop("STOPPED", GUI_PURE_RED)
-            elif kind == "stopped":
-                box_mode["value"] = "stopped"
-                last_done = payload
-                set_status_box(
-                    "STOPPED BY USER", "", "", "STOPPED", GUI_ORANGE,
-                    f"Last fully completed step: {last_done}. "
-                    "Run Run_Pog_Engine.bat again to continue from there.",
-                )
-                unload_note = "" if LLM_BACKEND == "api" else "Ollama models unloaded. "
-                append_log(
-                    f"\nStopped by user. Last fully completed step: {last_done}.\n"
-                    f"{unload_note}Run Run_Pog_Engine.bat again to continue.\n",
-                    "warning",
-                )
-                _disable_stop("STOPPED", GUI_ORANGE)
-            elif kind == "sleep_cancelled":
-                box_mode["value"] = "sleep-cancelled"
-                set_status_box(
-                    "ALL STEP FINISHED", "", "", "DONE", GUI_NEON_GREEN,
-                    "Auto-sleep cancelled by mouse/keyboard activity.",
-                )
-                append_log(
-                    "[sleep] Input detected during the countdown - auto-sleep cancelled.\n",
-                    "warning",
-                )
-            elif kind == "complete":
-                box_mode["value"] = "finished"
-                status_message = str(payload)
-                if AUTO_SLEEP_AFTER_PIPELINE:
-                    status_message += f" PC will go to sleep in {AUTO_SLEEP_DELAY_SECONDS}s (input cancels it)."
-                set_status_box(
-                    "ALL STEP FINISHED", "", "", "DONE", GUI_NEON_GREEN,
-                    (
-                        "POG ENGINE HAS FINISHED ALL STEPS"
-                        if not AUTO_SLEEP_AFTER_PIPELINE
-                        else status_message
-                    ),
-                )
-                append_log(f"\n{status_message}\n", "success")
-                write_run_log(f"[PROGRESS] {len(steps)}/{len(steps)}\n")
-                _disable_stop("FINISHED", GUI_NEON_GREEN)
-                if AUTO_SLEEP_AFTER_PIPELINE:
-                    append_log(
-                        f"[sleep] Auto-sleep is enabled; suspending Windows in "
-                        f"{AUTO_SLEEP_DELAY_SECONDS}s unless you move the mouse or type.\n",
-                        "success",
-                    )
-                    threading.Thread(target=request_system_sleep, daemon=True).start()
-
-        root.after(80, drain_events)
 
     # ------------------------------------------------------- opening fade-in
     intro_cells: list[str] = [f"st:{index}" for index in range(len(steps))]
@@ -4732,7 +4802,6 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
 
     def on_window_close() -> None:
         glow_clock["running"] = False
-        close_step_log()
         if gallery_render_after["id"] is not None:
             root.after_cancel(gallery_render_after["id"])
         if gallery_rotation_after["id"] is not None:
@@ -4740,7 +4809,7 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
         if map_resize_after["id"] is not None:
             root.after_cancel(map_resize_after["id"])
         hide_tooltip()
-        close_run_log()
+        run.close()
         root.destroy()
 
     root.protocol("WM_DELETE_WINDOW", on_window_close)
@@ -4754,16 +4823,164 @@ def run_all_gui(target_folder: Path, base_name: str) -> int:
     if len(gallery_paths) > 1:
         gallery_rotation_after["id"] = root.after(8000, rotate_gallery)
 
-    # One-time layout migration for pre-redesign VOD folders.
-    migrate_legacy_vod_folder(target_folder, events)
 
-    threading.Thread(target=worker, daemon=True).start()
+    def drain_events() -> None:
+        run.pump()
+        root.after(80, drain_events)
+
+    run.view = SimpleNamespace(
+        paint=_paint_cell,
+        log=show_log,
+        box=set_status_box,
+        stop_label=_disable_stop,
+        warn=lambda title, message: messagebox.showwarning(title, message, parent=root),
+    )
+    run.start()
     root.after(80, drain_events)
     root.after(120, fade_window_in)
     root.after(220, run_intro)
     root.mainloop()
-    close_run_log()
-    return exit_code["value"]
+    run.close()
+    return run.exit_code
+
+
+def run_all_gui(target_folder: Path, base_name: str) -> int:
+    """Run the five pipeline steps and record each attempt's wall time.
+
+    Successful, skipped, failed, and stopped attempts are appended to
+    ``View_Pipeline_Duration_History.csv`` beside this script. The duration viewer
+    displays averages from successful attempts.
+
+    Opens the HTML window, or the classic tkinter one when RUN_ALL_WINDOW says so
+    or this PC cannot show the HTML one."""
+    run = PipelineRun(target_folder, base_name)
+    if RUN_ALL_WINDOW == "html":
+        try:
+            import run_all_web
+        except ImportError:
+            reason = "run_all_web.py is missing. Run Update_PogEngine.bat --force to get it"
+        else:
+            images = gallery_image_paths()
+            reason = run_all_web.show(
+                run, run_all_page_info(run, len(images)), images,
+                {"waiting": GUI_PROGRESS_RED, "background": GUI_BG},
+                lambda: run_all_review(run),
+                lambda rank, choice: save_review_choice(run, rank, choice),
+            )
+        if reason is None:
+            run.close()
+            return run.exit_code
+        run.events.put((
+            "log",
+            f"[window] Opened the classic window because {reason}.\n",
+        ))
+    return run_all_tk(run)
+
+
+def run_all_review(run: PipelineRun) -> dict | None:
+    """The ranked highlights of a finished run and the video they point into."""
+    rows = ranked_highlight_rows(run)
+    if rows is None:
+        return None
+    choices = load_review_choices(run)
+    highlights = []
+    for row in rows:
+        hours, minutes, seconds = (int(part) for part in row["Timestamp"].split(":")[:3])
+        highlights.append({
+            "rank": int(row["Rank"]), "score": row["Score"], "at": hours * 3600 + minutes * 60 + seconds,
+            "time": row["Timestamp"], "title": row["Title"], "reason": row["Reason"],
+            "category": row["Category"], "choice": choices.get(review_key(row), ""),
+        })
+    videos = [
+        path for path in sorted(run.target_folder.iterdir())
+        if path.suffix.casefold() in {".mp4", ".mkv", ".mov"}
+    ]
+    # The VOD itself first, in case another video was put in the folder.
+    videos.sort(key=lambda path: path.stem != run.base_name)
+    return {
+        "highlights": highlights, "video": videos[0] if videos else None,
+        "before": PREVIEW_CLIP_SECONDS_BEFORE, "after": PREVIEW_CLIP_SECONDS_AFTER,
+        "file": PICKED_EDL_NAME,
+    }
+
+
+def ranked_highlight_rows(run: PipelineRun) -> list[dict[str, str]] | None:
+    csv_path, _ = run_all_file_info(run.target_folder, run.base_name, "highlights_csv")
+    if csv_path is None:
+        return None
+    with csv_path.open(encoding="utf-8-sig", newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+# Keep/reject choices from the review. They are stored by time and title, not by
+# rank, so they survive a new ranking that finds the same moment again.
+PICKED_EDL_NAME = "picked_markers.edl"
+# The colors the review uses for its markers, by their DaVinci names.
+PICKED_EDL_COLORS = {"Emotion": "Pink", "Gameplay": "Blue", "Viral": "Yellow", "Audio": "Cyan"}
+
+
+def review_key(row: dict[str, str]) -> str:
+    return f"{row['Timestamp']} {row['Title']}"
+
+
+def review_choices_path(run: PipelineRun) -> Path:
+    return Path(step_subdir(run.target_folder, 5)) / "review_choices.json"
+
+
+def load_review_choices(run: PipelineRun) -> dict[str, str]:
+    try:
+        choices = json.loads(review_choices_path(run).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return choices if isinstance(choices, dict) else {}
+
+
+def save_review_choice(run: PipelineRun, rank: int, choice: str) -> int:
+    """Store "keep", "reject" or "" for one highlight and rewrite the DaVinci
+    file with only the kept ones. top*_markers.edl is left alone. Returns how
+    many are kept."""
+    import analyze_highlights_emotion
+
+    rows = ranked_highlight_rows(run) or []
+    choices = load_review_choices(run)
+    for row in rows:
+        if int(row["Rank"]) == rank:
+            choices.pop(review_key(row), None)
+            if choice in {"keep", "reject"}:
+                choices[review_key(row)] = choice
+    path = review_choices_path(run)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(choices, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temporary, path)
+
+    kept = [row for row in rows if choices.get(review_key(row)) == "keep"]
+    edl_path = run.target_folder / PICKED_EDL_NAME
+    if kept:
+        analyze_highlights_emotion.write_markers_edl(
+            edl_path, "PICKED_HIGHLIGHTS", kept,
+            lambda row: PICKED_EDL_COLORS.get(row["Category"], "Cream"),
+        )
+    else:
+        edl_path.unlink(missing_ok=True)
+    return len(kept)
+
+
+def run_all_page_info(run: PipelineRun, image_count: int) -> dict:
+    """What the HTML window shows that does not change during a run."""
+    steps = []
+    for index in range(len(run.steps)):
+        minis = [
+            {"key": code, "code": code.upper(), "name": name,
+             "text": mini_description(index, code, run.target_folder)}
+            for code, name in _mini_stages_for_step(index, run.target_folder)
+        ]
+        info = "\n".join(part for part in _step_model_details(index, run.target_folder) if part)
+        steps.append({"name": run._short_label(index).upper(), "info": info, "minis": minis})
+    return {
+        "title": f"POG ENGINE: {RUN_ALL_VERSION} - {run.route_name}",
+        "path": f"{run.base_name}  *  {run.target_folder}",
+        "steps": steps, "images": image_count, "folder": str(GALLERY_DIR),
+    }
 
 
 def move_related_files(video_file: Path, target_folder: Path) -> int:
@@ -4858,7 +5075,7 @@ def organize_video(video_file: Path) -> Path:
 
     for name, content in bat_files.items():
         out_path = step5_dir / name if name.startswith("5") and name[1].isalpha() else target_folder / name
-        write_text_crlf(out_path, content, encoding="ascii")
+        write_bat(out_path, content)
 
     print(f"Created helper scripts in '{target_folder}':")
     if is_single_track:

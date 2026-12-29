@@ -1,0 +1,284 @@
+<!doctype html>
+<!-- The Run All window, drawn by run_all_web.py. Design by Kaiz. The bold font is Anton (SIL Open Font License),
+     used when Helvetica Compressed is not installed. -->
+<html lang="en"><head><meta charset="utf-8"><title>Run All / VOD Highlight Pipeline</title>
+<meta name="viewport" content="width=device-width">
+<style>
+@font-face{font-family:Anton;src:url("Anton-Regular.ttf")}
+:root{--done:#00ff7e;--run:#1d874d;--fail:#ff0000;--wait:#751313;--stop:#ff8b1b;--ink:#181818;--white:#f9f9f9;--bg:#181818;--orange:#ff8b1b;
+ --bold:"Helvetica Compressed","Helvetica-Compressed",Anton,Impact,sans-serif;--reg:Helvetica,Arial,sans-serif}
+*{box-sizing:border-box}
+body{margin:0;height:100vh;overflow:hidden;background:var(--bg);color:var(--white);font:18px/1.2 var(--reg);letter-spacing:-.03em;display:flex;flex-direction:column}
+#app{flex:1;min-height:0;padding:12px 12px 14px;display:grid;grid-template-rows:auto 1fr;gap:20px}
+header{display:flex;align-items:center;gap:14px}
+h1{margin:0;font:400 42px/1.05 var(--bold);letter-spacing:0;white-space:nowrap}
+.path{color:var(--orange);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.titles{flex:1;min-width:0}
+button{font:400 20px/1 var(--bold);letter-spacing:.02em;color:var(--orange);background:none;border:2px solid var(--orange);padding:10px 18px;cursor:pointer}
+button:hover,button:focus-visible,button[aria-pressed=true]{background:var(--orange);color:var(--ink);outline:none}
+main{min-height:0;display:grid;gap:22px;grid-template-columns:minmax(0,1.12fr) minmax(0,1fr)}
+.left{min-height:0;display:grid;gap:22px 14px;grid-template:148px minmax(0,1fr)/minmax(0,4fr) minmax(0,3fr)}
+.panel{position:relative;border:2px solid var(--white);min-width:0;min-height:0}
+.panel>h2{position:absolute;top:-.68em;left:20px;margin:0;padding:0 14px;background:var(--bg);color:var(--orange);font:400 18px/1.2 var(--reg);white-space:nowrap}
+#log{height:calc(100% - 12px);margin-top:12px;overflow:auto;padding:2px 8px 6px;font-size:14px;line-height:1.3;letter-spacing:-.01em;white-space:pre-wrap;overflow-wrap:anywhere;scrollbar-width:thin;scrollbar-color:var(--orange) var(--bg)}
+#step{padding:16px 8px 6px;overflow:auto}#step .detail{font-size:14px;letter-spacing:-.01em;margin-top:4px;white-space:pre-wrap;overflow-wrap:anywhere}
+.success{color:var(--done)}.failure{color:var(--fail)}.warning{color:var(--orange)}
+button:disabled{cursor:default;background:none;color:var(--k,var(--wait));border-color:var(--k,var(--wait))}
+#map{grid-column:1/3}#map svg,#glow{position:absolute;inset:0;width:100%;height:100%}
+#gallery{display:grid;place-items:center;overflow:hidden;font:400 clamp(60px,6.6vw,128px)/1 var(--bold)}
+#gallery small{display:block;font:16px/1.4 var(--reg);color:var(--orange);text-align:center;overflow-wrap:anywhere}
+#gallery img{cursor:pointer}#gallery img,#saver img{width:100%;height:100%;object-fit:contain}
+dialog{max-width:560px;padding:20px;background:var(--bg);color:var(--white);border:2px solid var(--orange);white-space:pre-wrap}dialog::backdrop{background:#000a}
+dialog b{display:block;margin-bottom:10px;font:400 24px/1.2 var(--bold);letter-spacing:.01em;color:var(--orange)}dialog button{display:block;margin:18px 0 0 auto}
+.normal #gallery{display:none}.normal main{grid-template-columns:minmax(0,1fr)}
+.normal .left{grid-template-rows:112px minmax(0,1fr)}.normal #step{font-size:15px;padding-top:14px}.normal #step .detail{font-size:13px;margin-top:2px}.normal #app{gap:16px}
+#saverBtn{display:none}.normal #saverBtn{display:block}
+/* map */
+.wire{fill:none;stroke:var(--orange);stroke-width:1.5;vector-effect:non-scaling-stroke}
+[data-s=Done],[data-s=Skipped]{--c:var(--done)}[data-s=Running]{--c:var(--now,var(--run))}[data-s=Failed]{--c:var(--fail)}[data-s=Stopped]{--c:var(--stop)}[data-s=Waiting]{--c:var(--wait)}
+.cell .body{fill:var(--c);transition:fill .35s}.cell .tab{fill:var(--orange)}
+.cell{outline:none;cursor:default}.cell:hover .body,.cell:focus-visible .body{stroke:var(--white);stroke-width:2;vector-effect:non-scaling-stroke}
+.cell .cap{fill:var(--ink);font-family:var(--bold);text-anchor:middle;letter-spacing:0}
+.label{fill:var(--orange);font-family:var(--reg);font-size:var(--label,27px)}
+[data-s=Running] .body{transition:none}
+/* the finished run: full video, a marker per highlight, and the judge's ranking */
+#review{display:none;container-type:size}.reviewed #gallery,.reviewed #saverBtn{display:none!important}
+.reviewed:not(.normal) #review,.reviewing #review{display:block}.reviewing .left{display:none}.reviewing main{grid-template-columns:minmax(0,1fr)}
+#reviewBtn{display:none}.reviewed #reviewBtn{display:block}
+.rv{height:100%;padding:18px 10px 10px;display:grid;gap:10px;grid-template:minmax(0,1fr) auto auto auto minmax(150px,36%)/minmax(0,1fr)}
+@container (min-width:900px){.rv{grid-template:minmax(0,1fr) auto auto auto/minmax(0,1fr) minmax(320px,30%)}#list{grid-area:1/2/5/3}}
+.stage{position:relative;min-height:0;background:#000}#vid{position:absolute;inset:0;width:100%;height:100%;cursor:pointer}
+#vidNote{position:absolute;inset:0;margin:auto;height:max-content;padding:0 24px;text-align:center;color:var(--orange)}#vidNote:empty{display:none}
+#tl{position:relative;touch-action:none;user-select:none;cursor:pointer;font-size:13px;letter-spacing:0}#tl svg{display:block;width:100%}
+#tl text{fill:var(--orange);font-size:12px}#tl .lane{stroke:#3a3a3a}#tl .mk{fill:var(--k);stroke:var(--bg);stroke-width:1}
+#tl .mk.cur{stroke:var(--white);stroke-width:1.5;transform-box:fill-box;transform-origin:center;transform:scale(1.5)}#tl .head{stroke:var(--white);stroke-width:1.5;pointer-events:none}#tl .key{cursor:pointer}#tl .key text{fill:var(--k);font-size:13px}#tl .key.off{opacity:.35}#tl .mk.reject{opacity:.22}#tl .kb{display:none;fill:var(--done);pointer-events:none}#tl .kb.keep{display:block}
+#zoom{display:flex;align-items:center;gap:6px;color:var(--orange);font-size:13px}#zoom button{height:26px;font-size:15px;line-height:1;padding:0 9px}#zoom #zin,#zoom #zout{width:30px;padding:0;font:700 20px/1 var(--reg)}#over{flex:1;height:18px;touch-action:none;cursor:pointer}#over rect.all{fill:#262626}#over rect.view{fill:#ff8b1b33;stroke:var(--orange)}
+.bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-variant-numeric:tabular-nums}.bar button{font-size:16px;padding:7px 12px}.bar .sp{flex:1}
+.bar label{display:flex;align-items:center;gap:6px;color:var(--orange);font-size:14px}.bar input{width:80px;accent-color:var(--orange)}
+#list{margin:0;padding:0;list-style:none;overflow:auto;scrollbar-width:thin;scrollbar-color:var(--orange) var(--bg)}
+#list{container:list/inline-size}#list li{display:grid;grid-template-columns:minmax(0,1fr) auto;border-bottom:1px solid #333}
+.row{display:grid;grid-template-columns:28px 16px 72px minmax(0,1fr) 44px;gap:8px;align-items:center;padding:7px 8px;border:0;color:var(--white);font:16px/1.25 var(--reg);letter-spacing:-.01em;text-align:left;font-variant-numeric:tabular-nums}
+.row b{font:400 20px/1 var(--bold);color:var(--orange)}.row i{height:20px;background:var(--k);clip-path:polygon(0 45%,100% 0,100% 55%,0 100%)}.row em{font-style:normal;text-align:right;color:var(--orange)}
+.row p{display:none;grid-column:3/6;margin:0;font-size:14px;color:#cfcfcf}.cur .row p{display:block}#list .cur{background:#2a2a2a;box-shadow:inset 4px 0 var(--k)}.row:hover{background:#242424;color:var(--white)}.row:focus-visible{outline:2px solid var(--white);outline-offset:-2px;background:#2a2a2a;color:var(--white)}
+@container list (max-width:470px){.row{grid-template-columns:24px 14px minmax(0,1fr) 44px}.row .t{grid-area:2/3/3/5}.row p{grid-column:3/5}}
+.pick{display:flex;gap:4px;align-items:center;padding:0 8px 0 4px}.pick button{width:30px;height:30px;padding:0;display:grid;place-items:center;border-width:1px;color:#aaa;border-color:#555}.pick svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:2.5}
+.pick button:hover,.pick button:focus-visible{background:#444;color:var(--white)}.pick .keep[aria-pressed=true],#keep:hover,#keep:focus-visible{background:var(--done);border-color:var(--done);color:var(--ink)}.pick .reject[aria-pressed=true],#reject:hover,#reject:focus-visible{background:var(--fail);border-color:var(--fail);color:var(--ink)}
+#keep{color:var(--done);border-color:var(--done)}#reject{color:var(--fail);border-color:var(--fail)}
+#list .reject .row{opacity:.5}#list .reject .t{text-decoration:line-through}
+/* opening: window by window, piece by piece, cell by cell */
+.in{animation:fade .45s both;animation-delay:calc(var(--d,0)*1ms)}
+@keyframes fade{from{opacity:0}to{opacity:1}}
+#tip{position:fixed;z-index:5;width:400px;max-width:calc(100vw - 24px);padding:18px 14px 12px;background:var(--bg);pointer-events:none;visibility:hidden;font-size:16px;line-height:1.3;letter-spacing:-.01em}
+#tip b{display:block;font:400 21px/1.2 var(--bold);letter-spacing:.01em}#tip p{margin:8px 0 0}
+#saver{position:fixed;inset:0;z-index:9;background:#000;display:none;cursor:none}#saver.on{display:block}
+#saver svg{width:100%;height:100%;display:block}
+</style></head><body>
+<div id="app">
+ <header><div class="titles"><h1 class="in" id="title"></h1><div class="path in" id="path" style="--d:120"></div></div>
+  <button id="reviewBtn"></button><button id="saverBtn">SCREEN SAVER MODE</button><button id="stop" class="in" style="--d:240">STOP RUN</button></header>
+ <main><div class="left">
+  <section class="panel in" style="--d:350"><h2 id="logTitle">LIVE CONSOLE: 0 LINES</h2><div id="log" tabindex="0" aria-label="Live console"></div></section>
+  <section class="panel in" style="--d:600"><h2 id="stepTitle">STANDBY</h2><div id="step" aria-live="polite"></div></section>
+  <section class="panel in" id="map" style="--d:850"></section>
+ </div><section class="panel in" id="gallery" style="--d:1100"></section>
+ <section class="panel" id="review"><h2 id="reviewTitle"></h2><div class="rv">
+  <div class="stage"><video id="vid" preload="metadata"></video><p id="vidNote"></p></div>
+  <div id="tl"></div>
+  <div id="zoom">ZOOM<button id="zout" aria-label="Zoom out">&minus;</button><button id="zin" aria-label="Zoom in">+</button><button id="zfit">FIT</button><svg id="over" aria-label="Whole video"></svg></div>
+  <div class="bar"><button id="play">PLAY</button><button id="prev">PREVIOUS</button><button id="next">NEXT</button><button id="keep">KEEP</button><button id="reject">REJECT</button><span id="clock"></span><span class="sp"></span><label>VOLUME<input type="range" id="vol" min="0" max="1" step=".05" value="1"></label><button id="sort">SORTED BY RANK</button></div>
+  <ol id="list"></ol></div></section></main>
+</div>
+<div id="tip" class="panel" role="tooltip"><h2></h2><div></div></div>
+<div id="saver"></div>
+<dialog id="warn"><b></b><div></div><button>OK</button></dialog>
+<script>
+"use strict";
+const $=s=>document.querySelector(s);
+// How each step's wires leave it, from the owner's drawing. New steps use the last rule.
+const RULES=[{out:"all"},{out:"all",bend:1,feed:1},{out:"last",bend:1},{out:"last"}];
+let steps=[],cells={},images=0,follow=true,running=true,lines=0,slide=0,saverTimer=0;
+const esc=t=>t.replace(/[&<>"]/g,c=>`&#${c.charCodeAt()};`);
+// ---- SVG map. Units come from the owner's Progress_window_detailed drawing; the cell shape is traced from his mini cell files.
+const P=288,SW=192,SH=55,TOP=44,X0=40,CELL=100,SIDE=55,ROW=92,FIRST=118;
+const mini=(x,t,up)=>up?{body:[[x,t+100],[x+100,t],[x+100,t+SIDE],[x,t+100+SIDE]],tab:[[x,t+100],[x+27.5,t+72.5],[x+27.5,t+87.5],[x,t+115]]}
+ :{body:[[x,t],[x+100,t+100],[x+100,t+100+SIDE],[x,t+SIDE]],tab:[[x,t],[x+27.5,t+27.5],[x+27.5,t+42.5],[x,t+15]]};
+const rect=(x,y,w,h)=>[[x,y],[x+w,y],[x+w,y+h],[x,y+h]],pts=a=>a.map(p=>p.join()).join(" ");
+function buildMap(){ // everything is placed from the step data, so added steps make their own room
+ const n=steps.length,rows=Math.max(...steps.map(s=>s.minis.length)),mid=TOP+SH/2,syncY=FIRST+(rows-1)*ROW+155+44,sm=syncY+27,finY=syncY+54+92;
+ const px=i=>X0+i*P,spine=i=>px(i)+(i%2?113:73);let w="",c="",d=1250;glows=[];
+ const wire=p=>w+=`<path class="wire in" style="--d:${1000+w.length/40|0}" d="${p}"/>`;
+ const cell=(k,body,extra,label)=>{c+=`<g class="cell in" style="--d:${d}" tabindex="0" role="img" data-k="${k}" aria-label="${esc(label)}"><polygon class="body" points="${pts(body)}"/>${extra}</g>`;glows.push([k,body]);d+=45};
+ const cap=(x,y,t,s=46)=>`<text class="cap" x="${x}" y="${y}" font-size="${s}" dominant-baseline="central">${t}</text>`;
+ steps.forEach((s,i)=>{const x=px(i),up=i%2==0,bus=x+230,r=RULES[Math.min(i,RULES.length-1)],last=i==n-1;
+  if(!last)wire(`M${x+SW} ${mid}H${px(i+1)}`);
+  wire(`M${spine(i)} ${TOP+SH}V${sm}`);
+  cell(`st:${i}`,rect(x,TOP,SW,SH),cap(x+SW/2,mid,`ST-${i+1}`),`Step ${i+1}`);
+  let low=0;
+  s.minis.forEach((m,k)=>{const t=FIRST+k*ROW,cx=x+40,q=mini(cx,t,up),rt=up?t:t+100,wy=rt+29;
+   cell(`mini:${i}:${m.key}`,q.body,`<polygon class="tab" points="${pts(q.tab)}"/><text class="label" x="${cx+103}" y="${rt+23}">${esc(m.code)}</text>`,`${m.code} ${m.name}`);
+   if(!last&&r.out=="all"){wire(`M${cx+100} ${wy}H${bus}`);low=Math.max(low,wy)}
+   if(!last&&r.out=="last"&&k==s.minis.length-1)wire(`M${cx+100} ${wy}H${bus-28}L${bus} ${wy-28}V${r.bend?mid+28:mid}`+(r.bend?`L${bus+28} ${mid}`:""));
+   if(i&&RULES[Math.min(i-1,RULES.length-1)].feed){const b=px(i-1)+230,y=t+147;wire(`M${b} ${y}H${cx-26}L${cx} ${y-26}`)}
+  });
+  if(!last&&r.out=="all"){if(r.feed)low=Math.max(low,FIRST+(steps[i+1].minis.length-1)*ROW+147);wire(`M${bus} ${low}V${r.bend?mid+28:mid}`+(r.bend?`L${bus+28} ${mid}`:""))}
+ });
+ wire(`M${spine(0)} ${sm}H${spine(n-1)}`);
+ for(let j=0;j<n-1;j++){const cx=(spine(j)+spine(j+1))/2,dir=Math.sign((n-2)/2-j)*44;
+  wire(`M${cx} ${syncY+54}L${cx+dir} ${syncY+54+44}V${finY}`);
+  cell(`sync:${j}`,rect(cx-SW/2,syncY,SW,54),cap(cx,sm,`SYNC:${j+1}-${j+2}`,38),`Sync ${j+1} to ${j+2}`)}
+ const fx=(spine(0)+spine(1))/2-SW/2+12,fw=spine(n-1)-fx;
+ cell("finish",rect(fx,finY,fw,55),cap(fx+fw/2,finY+27.5,"POG ENGINE FINISH"),"Pog Engine finish");
+ const W=px(n-1)+SW+X0,H=finY+55+34,vb=`viewBox="0 0 ${W} ${H}"`;
+ $("#map").innerHTML=`<canvas id="glow" class="in" style="--d:${d+200}"></canvas><svg ${vb}>${w}${c}</svg>`;
+ $("#map").dataset.w=W;$("#map").dataset.h=H;phase=0;fitLabels();
+ clearInterval(blinkTimer);blinkTimer=setInterval(()=>{phase=(phase+1)%16;blink()},120);
+}
+// ---- the blink, copied from the classic window: 16 steps of 120 ms, one clock for every cell.
+// Working cells glide from Progress Green to Neon Green and back, quick up and slower down.
+// The glow is three blurred copies of the cell [blur in px, gamma, white]: hot rim, dense middle, wide bloom.
+const GLOW=[[3,.55,.45],[8,.38,.15],[18,.5,0]],PAD=44,DARK=[29,135,77],NEON=[0,255,126];
+const BLINK={work:[.3,.338,.424,.544,.68,.812,.919,.985,1,.962,.876,.756,.62,.488,.381,.315],
+ bad:[.35,.375,.445,.551,.675,.799,.905,.975,1,.975,.905,.799,.675,.551,.445,.375],
+ calm:[.8,.808,.829,.862,.9,.938,.971,.992,1,.992,.971,.938,.9,.862,.829,.808]};
+const KIND={Done:"calm",Skipped:"calm",Stopped:"calm",Running:"work",Failed:"bad"}; // Waiting (Progress Red) never glows
+const TINT={Done:"--done",Skipped:"--done",Stopped:"--stop",Failed:"--fail"},cssColor=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim().match(/[0-9a-f]{2}/gi).map(x=>parseInt(x,16));
+let glows=[],phase=0,blinkTimer=0;const sprites=new Map(); // each glow picture is made once and reused, so blinking stays cheap
+function once(key,make){if(!sprites.has(key))sprites.set(key,make());return sprites.get(key)}
+function glowSprite(shape,q,r,state,rgb){const name=shape.join(),m=Math.ceil(PAD*r),w=Math.ceil(Math.max(...shape.map(p=>p[0]))*q)+2*m,h=Math.ceil(Math.max(...shape.map(p=>p[1]))*q)+2*m;
+ return once(name+state+phase,()=>{
+  const soft=once(name,()=>GLOW.map(([px])=>{const g=new OffscreenCanvas(w,h).getContext("2d",{willReadFrequently:true});
+   g.shadowColor="#000";g.shadowBlur=2*px*r;g.shadowOffsetX=2*w;g.beginPath();shape.forEach(([x,y])=>g.lineTo(m+x*q-2*w,m+y*q));g.fill(); // only the shadow lands on the canvas
+   return g.getImageData(0,0,w,h).data})),f=BLINK[KIND[state]][phase];
+  const fade=GLOW.map(([,gamma])=>Float32Array.from({length:256},(_,a)=>(a/255)**gamma*f)),tint=GLOW.map(([,,white])=>rgb.map(c=>(c+(255-c)*white)/255));
+  const c=new OffscreenCanvas(w,h),g=c.getContext("2d"),img=g.createImageData(w,h),o=img.data;
+  for(let i=3;i<o.length;i+=4){let R=0,G=0,B=0,A=0;
+   for(let l=0;l<3;l++){const a=soft[l][i];if(!a)continue;const v=fade[l][a],n=1-v,k=a*v,t=tint[l]; // the color fades out before the glow does, which keeps it tight
+    R=t[0]*k+R*n;G=t[1]*k+G*n;B=t[2]*k+B*n;A=v+A*n}
+   if(A){o[i-3]=R/A;o[i-2]=G/A;o[i-1]=B/A;o[i]=A*255}}
+  g.putImageData(img,0,0);return c})}
+function blink(){const c=$("#glow"),svg=$("#map svg"),at=svg&&svg.getScreenCTM();if(!at||!c.width)return;
+ const t=(BLINK.work[phase]-.3)/.7,now=DARK.map((a,i)=>Math.round(a+(NEON[i]-a)*t)),r=devicePixelRatio,box=c.getBoundingClientRect(),g=c.getContext("2d"),q=at.a*r,m=Math.ceil(PAD*r);
+ document.querySelectorAll("#map .cell[data-s=Running]").forEach(e=>e.style.setProperty("--now",`rgb(${now})`));
+ g.clearRect(0,0,c.width,c.height);
+ for(const [k,body] of glows){const s=cells[k]&&cells[k].s;if(!KIND[s])continue;
+  const x=Math.min(...body.map(p=>p[0])),y=Math.min(...body.map(p=>p[1])),rgb=s=="Running"?now:once(s,()=>cssColor(TINT[s]));
+  g.drawImage(glowSprite(body.map(p=>[p[0]-x,p[1]-y]),q,r,s,rgb),Math.round((at.e+x*at.a-box.left)*r)-m,Math.round((at.f+y*at.a-box.top)*r)-m)}}
+function fitLabels(){const m=$("#map"),c=$("#glow"),s=Math.min(m.clientWidth/m.dataset.w,m.clientHeight/m.dataset.h);if(!(s>0))return;m.style.setProperty("--label",Math.min(34,Math.max(27,12/s))+"px");
+ c.width=c.clientWidth*devicePixelRatio;c.height=c.clientHeight*devicePixelRatio;sprites.clear();blink()}
+// ---- live updates from the run
+$("#log").onscroll=e=>{const b=e.target;follow=b.scrollHeight-b.scrollTop-b.clientHeight<40}; // scrolling up to read stops the auto-scroll
+new ResizeObserver(()=>{if(follow)$("#log").scrollTop=1e9}).observe($("#log"));
+function el(tag,text,cls){const e=document.createElement(tag);e.textContent=text;if(cls)e.className=cls;return e}
+function paint(changes){Object.assign(cells,changes);for(const k in changes)document.querySelectorAll(`[data-k="${k}"]`).forEach(e=>e.dataset.s=changes[k].s);
+ if(tipFor&&changes[tipFor.dataset.k])showTip(tipFor)}
+const KEEP=2000; // console rows kept on screen; the full log is on disk
+function addLog(items){const box=$("#log"),f=document.createDocumentFragment();
+ for(const [t] of items)lines+=t.split("\n").length-1||1;
+ for(const [t,tag] of items.slice(-KEEP))f.append(el("div",t.replace(/\n$/,""),tag));
+ box.append(f);for(let n=box.childElementCount-KEEP;n>0;n--)box.firstChild.remove();
+ if(follow)box.scrollTop=1e9;$("#logTitle").textContent=`LIVE CONSOLE: ${lines.toLocaleString("en")} LINES`}
+function setBox(b){$("#stepTitle").textContent=b.title;const w=el("div",b.word);w.style.color=b.color;
+ const out=[el("div",b.code),el("div",b.name),w,el("div",b.github?"Please check the log and raise an issue on GitHub":""),el("div",b.detail,"detail")];
+ $("#step").replaceChildren(...out.filter(e=>e.textContent));if(b.mode!="live"){running=false;closeSaver();size();if(b.mode=="finished"&&!rv)showReview()}}
+function update(u){
+ if(u.cells)paint(u.cells);if(u.log)addLog(u.log);if(u.box)setBox(u.box);
+ if(u.stop){const b=$("#stop");b.disabled=true;b.textContent=u.stop.text;b.style.setProperty("--k",u.stop.color)}
+ if(u.warn){closeSaver();$("#warn b").textContent=u.warn[0];$("#warn div").textContent=u.warn[1];if(!$("#warn").open)$("#warn").showModal()}}
+// ---- hover window
+const tip=$("#tip"),WORD={Waiting:"WAITING",Running:"WORKING",Done:"FINISHED",Skipped:"FINISHED EARLIER",Failed:"FAILED",Stopped:"STOPPED"};let tipFor=null;
+function showTip(e){tipFor=e;const k=e.dataset.k,[t,a,b]=k.split(":"),i=+a,now=cells[k],st=now.s;let h,name,text,more="";
+ if(t=="mini"){const m=steps[i].minis.find(m=>m.key==b);h="MINI STEP";name=`${m.code} - ${m.name.toUpperCase()}`;text=m.text;more=now.d||""}
+ if(t=="st"){h="STEP";name=`ST-${i+1} - ${steps[i].name}`;text=steps[i].info}
+ if(t=="sync"){h="SYNC";name=`SYNC:${i+1}-${i+2}`;text=`Lights up when Step ${i+1} has finished and Step ${i+2} is starting.`}
+ if(t=="finish"){h="FINISH";name="POG ENGINE FINISH";text="Turns green when every step and every sync is finished."}
+ tip.firstChild.textContent=h;const s=el("div",t=="sync"&&st!="Waiting"?"LIT":WORD[st]);s.style.color={Waiting:"var(--white)",Failed:"var(--fail)",Stopped:"var(--orange)"}[st]||"var(--done)";
+ const nm=el("b",name);nm.style.color="var(--orange)";tip.lastChild.replaceChildren(nm,s,el("p",text));if(more){const p=el("p",more);p.style.color="var(--orange)";tip.lastChild.append(p)}
+ const r=e.querySelector(".body").getBoundingClientRect(),w=tip.offsetWidth,hh=tip.offsetHeight;
+ let x=r.right+34,y=r.top;if(x+w>innerWidth-10)x=r.left-w-14;tip.style.left=Math.max(10,x)+"px";tip.style.top=Math.max(16,Math.min(y,innerHeight-hh-10))+"px";tip.style.visibility="visible"}
+const hideTip=()=>{tipFor=null;tip.style.visibility="hidden"},hit=e=>e.target.closest&&e.target.closest(".cell");
+$("#map").addEventListener("pointerover",e=>{const c=hit(e);c?showTip(c):hideTip()});$("#map").addEventListener("pointerleave",hideTip);
+$("#map").addEventListener("focusin",e=>{const c=hit(e);if(c&&c.matches(":focus-visible"))showTip(c)});$("#map").addEventListener("focusout",hideTip);
+// ---- normal window, gallery and screen saver
+function size(){const full=innerWidth>=screen.availWidth-4&&innerHeight>=screen.availHeight-80,n=!full||innerWidth<1400;document.body.classList.toggle("normal",n);$("#saverBtn").disabled=!images||!running;$("#reviewBtn").textContent=document.body.classList.contains("reviewing")?"BACK TO MAP":n?"REVIEW HIGHLIGHTS":"LARGER VIEW";fitLabels();if(images&&!n&&!$("#gallery img"))drawGallery()}
+addEventListener("resize",size);new ResizeObserver(fitLabels).observe($("#map"));
+const api=()=>window.pywebview.api,loadImage=async n=>{const i=new Image;i.src=await api().image(n);i.alt="Gallery image";return i};
+async function drawSlide(){const i=await loadImage(slide);if($("#saver").classList.contains("on"))$("#saver").replaceChildren(i)}
+function openSaver(){if(!images||!running)return;$("#saver").classList.add("on");api().fullscreen(true);drawSlide();saverTimer=setInterval(()=>{slide=(slide+1)%images;drawSlide()},8000)}
+function closeSaver(){if(!$("#saver").classList.contains("on"))return;clearInterval(saverTimer);$("#saver").classList.remove("on");$("#saver").replaceChildren();api().fullscreen(false)}
+async function drawGallery(){if(images&&!document.body.classList.contains("reviewed")&&!document.body.classList.contains("normal")){const i=await loadImage(slide);i.title="Screen saver mode";i.onclick=openSaver;$("#gallery").replaceChildren(i)}}
+$("#saverBtn").onclick=openSaver;$("#saver").onclick=closeSaver;$("#warn button").onclick=()=>$("#warn").close();
+addEventListener("keydown",e=>{if(e.key=="Escape"){closeSaver();hideTip()}});
+$("#stop").onclick=()=>{$("#stop").disabled=true;api().stop()};
+// ---- review: the full video with the judge's highlights on its timeline
+const COLORS={Emotion:"#ff4fa3",Gameplay:"#3da5ff",Viral:"#ffe14a",Audio:"#8be9ff"},vid=$("#vid"),GUT=84,LANE=20;
+let rv=null,cur=null,off=new Set(),byTime=false,len=0;
+const colorOf=c=>COLORS[c]||"#f9f9f9",clock=t=>[t/3600,t/60%60,t%60].map(n=>String(n|0).padStart(2,"0")).join(":");
+const shown=()=>rv.highlights.filter(h=>!off.has(h.category)).sort((a,b)=>byTime?a.at-b.at:a.rank-b.rank);
+async function showReview(){
+ rv=await api().review();if(!rv||!rv.highlights.length)return;
+ len=Math.max(...rv.highlights.map(h=>h.at))*1.02+rv.after;view=[0,len];document.body.classList.add("reviewed");reviewTitle();
+ if(rv.video)vid.src=rv.video;else $("#vidNote").textContent="No video found in the VOD folder.";
+ drawList();drawTimeline();size()}
+vid.onloadedmetadata=()=>{len=vid.duration;setView(0,len)};
+vid.onerror=()=>$("#vidNote").textContent="This window cannot play this video format. The markers and the list still show where each highlight is.";
+const ICON={keep:"M2 9l4 4 8-10",reject:"M3 3l10 10M13 3L3 13"};
+function drawList(){$("#list").replaceChildren(...shown().map(h=>{const li=el("li",""),b=el("button","","row"),p=el("div","","pick");li.style.setProperty("--k",colorOf(h.category));li.dataset.r=h.rank;
+ b.append(el("b",h.rank),el("i",""),el("span",h.time),el("span",h.title,"t"),el("em",`${h.score}/10`),el("p",`${h.category}. ${h.reason}`));b.onclick=()=>go(h);
+ for(const c of ["keep","reject"]){const k=el("button","",c);k.innerHTML=`<svg viewBox="0 0 16 16"><path d="${ICON[c]}"/></svg>`;k.title=k.ariaLabel=c=="keep"?"Keep":"Reject";k.onclick=()=>choose(h,h.choice==c?"":c);p.append(k)}
+ li.append(b,p);return li}));for(const h of rv.highlights)showChoice(h);mark(cur,false)}
+// ---- keep / reject: saved at once, and the DaVinci file always holds exactly the kept ones
+let saving=Promise.resolve();
+function showChoice(h){document.querySelectorAll(`#list [data-r="${h.rank}"],#tl [data-r="${h.rank}"]`).forEach(e=>{for(const c of ["keep","reject"])e.classList.toggle(c,h.choice==c)});
+ document.querySelectorAll(`#list [data-r="${h.rank}"] .pick button`).forEach(b=>b.ariaPressed=b.classList.contains(h.choice||"-"))}
+function reviewTitle(error){const n=c=>rv.highlights.filter(h=>h.choice==c).length,k=n("keep"),x=n("reject"),t=$("#reviewTitle");t.style.color=error?"var(--fail)":"";
+ t.textContent=error?`COULD NOT SAVE: ${error}`:`HIGHLIGHTS: ${rv.highlights.length} RANKED`+(k?`, ${k} KEPT IN ${rv.file}`:"")+(x?`, ${x} REJECTED`:"")}
+function choose(h,c){h.choice=c;showChoice(h);reviewTitle();saving=saving.then(()=>api().choose(h.rank,c)).then(a=>{if(a.error)reviewTitle(a.error)})}
+// the big buttons and the K / X keys decide and move on to the next undecided one
+function decide(c){if(!cur)return;const s=shown(),i=s.indexOf(cur);choose(cur,c);const next=[...s.slice(i+1),...s.slice(0,i+1)].find(h=>!h.choice);if(next){go(next);if(document.activeElement.closest("#list"))$(`#list [data-r="${next.rank}"] .row`).focus()}}
+// ---- timeline. view = the part of the video it shows, in seconds
+let view=[0,0],chase=true; // chase: keep the playhead in view, until the user moves the view away from it
+const span=()=>view[1]-view[0],plot=()=>$("#tl").clientWidth-GUT-6,timeAt=x=>view[0]+(x-$("#tl").getBoundingClientRect().left-GUT)/plot()*span();
+function setView(a,b){const s=Math.min(len,Math.max(Math.min(20,len),b-a));a=Math.max(0,Math.min(len-s,a));view=[a,a+s];drawTimeline()}
+function moveView(a,b){chase=false;setView(a,b);chase=vid.currentTime>=view[0]&&vid.currentTime<=view[1]}
+function zoomAt(f,t){moveView(t-(t-view[0])*f,t+(view[1]-t)*f)}
+function zoomStep(f){const t=cur?cur.at:vid.currentTime||0,s=span()*f/2;moveView(t-s,t+s)} // the buttons center on the selected highlight
+const reveal=t=>{if(t<view[0]||t>view[1])setView(t-span()/2,t+span()/2)};
+function drawTimeline(){if(!rv)return;const W=$("#tl").clientWidth,cats=[...new Set([...Object.keys(COLORS),...rv.highlights.map(h=>h.category)])].filter(c=>rv.highlights.some(h=>h.category==c)),H=cats.length*LANE;
+ if(!W)return;const x=t=>GUT+(t-view[0])/span()*(W-GUT-6),seen=t=>t>=view[0]&&t<=view[1];let s="";
+ cats.forEach((c,i)=>{const y=i*LANE;s+=`<line class="lane" x1="${GUT}" x2="${W}" y1="${y+LANE/2}" y2="${y+LANE/2}"/><g class="key${off.has(c)?" off":""}" data-c="${esc(c)}" style="--k:${colorOf(c)}" tabindex="0" role="button" aria-pressed="${!off.has(c)}" aria-label="Show ${esc(c)} markers"><rect y="${y}" width="${GUT}" height="${LANE}" fill="transparent"/><polygon points="0,${y+12} 9,${y+3} 9,${y+9} 0,${y+18}" fill="${colorOf(c)}"/><text x="15" y="${y+15}">${esc(c)}</text></g>`});
+ const step=[2,5,10,30,60,120,300,600,900,1800,3600].find(n=>span()/n<=(W-GUT)/80)||7200;for(let t=Math.ceil(view[0]/step)*step;t<=view[1]&&x(t)<W-56;t+=step)s+=`<text x="${x(t)}" y="${H+14}">${clock(t)}</text>`;
+ // best rank last, so it is on top where markers overlap
+ for(const h of [...rv.highlights].sort((a,b)=>b.rank-a.rank))if(!off.has(h.category)&&seen(h.at)){const X=x(h.at),y=cats.indexOf(h.category)*LANE;s+=`<polygon class="mk ${h.choice}" data-r="${h.rank}" style="--k:${colorOf(h.category)}" points="${X-4},${y+9} ${X+4},${y+1} ${X+4},${y+11} ${X-4},${y+19}"><title>${esc(`${h.rank}. ${h.title} (${h.time})`)}</title></polygon><rect class="kb ${h.choice}" data-r="${h.rank}" x="${X-6}" y="${y+17}" width="12" height="3"/>`}
+ $("#tl").innerHTML=`<svg height="${H+18}">${s}<line class="head" y1="0" y2="${H}"/></svg>`;drawOverview();mark(cur,false);tick()}
+function drawOverview(){const W=$("#over").clientWidth,p=t=>t/len*W;$("#over").innerHTML=`<rect class="all" width="${W}" height="18"/>`+rv.highlights.filter(h=>!off.has(h.category)).map(h=>`<rect x="${p(h.at)}" y="4" width="2" height="10" fill="${colorOf(h.category)}"/>`).join("")+`<rect class="view" x="${p(view[0])+.5}" y=".5" width="${Math.max(3,p(span())-1)}" height="17"/>`}
+function mark(h,scroll=true){cur=h;document.querySelectorAll("#list .cur,#tl .cur").forEach(e=>e.classList.remove("cur"));if(!h)return;
+ document.querySelectorAll(`#list [data-r="${h.rank}"],#tl .mk[data-r="${h.rank}"]`).forEach(e=>{e.classList.add("cur");if(e.tagName=="polygon")e.parentNode.append(e);else if(scroll)e.scrollIntoView({block:"nearest"})})}
+function go(h){mark(h);chase=true;reveal(h.at);if(vid.readyState){vid.currentTime=Math.max(0,h.at-rv.before);vid.play().catch(()=>{})}tick()}
+function tick(){const t=Math.min(len,vid.currentTime||0),line=$("#tl .head");if(line){if(chase&&!vid.paused&&!vid.seeking&&(t>view[1]||t<view[0]))return setView(t-span()*.1,t+span()*.9);const X=GUT+(t-view[0])/span()*plot();line.setAttribute("x1",X);line.setAttribute("x2",X);line.style.display=t<view[0]||t>view[1]?"none":""}
+ $("#clock").textContent=`${clock(t)} / ${clock(len)}`;$("#play").textContent=vid.paused?"PLAY":"PAUSE";
+ const inside=h=>t>=h.at-rv.before-.5&&t<=h.at+rv.after;if(rv&&!vid.paused&&!vid.seeking&&!(cur&&inside(cur))){const h=shown().find(inside)||null;if(h!=cur)mark(h)}}
+for(const e of ["timeupdate","play","pause","seeked"])vid.addEventListener(e,tick);
+const toggle=()=>vid.paused?vid.play().catch(()=>{}):vid.pause(),skip=n=>{const s=shown();if(s.length)go(s[((cur?s.indexOf(cur):n>0?-1:0)+n+s.length)%s.length])};
+const seekTo=e=>{vid.currentTime=Math.min(view[1],Math.max(view[0],timeAt(e.clientX)));tick()};
+const flip=c=>{off.has(c)?off.delete(c):off.add(c);if(cur&&off.has(cur.category))cur=null;drawList();drawTimeline()};
+$("#tl").onpointerdown=e=>{const k=e.target.closest(".key"),m=e.target.closest(".mk");if(k)return flip(k.dataset.c);if(m)return go(rv.highlights.find(h=>h.rank==m.dataset.r));$("#tl").setPointerCapture(e.pointerId);seekTo(e)};
+$("#tl").onpointermove=e=>{if($("#tl").hasPointerCapture(e.pointerId))seekTo(e)};
+$("#tl").onkeydown=e=>{const k=e.target.closest(".key");if(k&&(e.key=="Enter"||e.key==" ")){e.preventDefault();flip(k.dataset.c);$(`#tl .key[data-c="${k.dataset.c}"]`).focus()}};
+vid.onclick=$("#play").onclick=toggle;$("#prev").onclick=()=>skip(-1);$("#next").onclick=()=>skip(1);$("#vol").oninput=e=>vid.volume=e.target.value;
+$("#sort").onclick=()=>{byTime=!byTime;$("#sort").textContent=byTime?"SORTED BY TIME":"SORTED BY RANK";drawList()};
+$("#tl").addEventListener("wheel",e=>{e.preventDefault();const side=e.shiftKey?e.deltaY||e.deltaX:Math.abs(e.deltaX)>Math.abs(e.deltaY)?e.deltaX:0;
+ if(side){const d=side/plot()*span();moveView(view[0]+d,view[1]+d)}else zoomAt(Math.exp(e.deltaY*.002),Math.max(view[0],Math.min(view[1],timeAt(e.clientX))))},{passive:false});
+const panTo=e=>{const r=$("#over").getBoundingClientRect(),t=(e.clientX-r.left)/r.width*len;moveView(t-span()/2,t+span()/2)};
+$("#over").onpointerdown=e=>{$("#over").setPointerCapture(e.pointerId);panTo(e)};$("#over").onpointermove=e=>{if($("#over").hasPointerCapture(e.pointerId))panTo(e)};
+$("#zin").onclick=()=>zoomStep(.5);$("#zout").onclick=()=>zoomStep(2);$("#zfit").onclick=()=>moveView(0,len);
+$("#keep").onclick=()=>decide("keep");$("#reject").onclick=()=>decide("reject");
+$("#reviewBtn").onclick=()=>{document.body.classList.toggle("reviewing");size()};
+new ResizeObserver(drawTimeline).observe($("#tl"));
+addEventListener("keydown",e=>{if(!rv||e.ctrlKey||e.altKey||e.metaKey||e.target.closest("button,input,.key")&&e.key==" ")return;const f={" ":toggle,ArrowLeft:()=>vid.currentTime-=5,ArrowRight:()=>vid.currentTime+=5,n:()=>skip(1),p:()=>skip(-1),k:()=>decide("keep"),x:()=>decide("reject"),"+":()=>zoomStep(.5),"=":()=>zoomStep(.5),"-":()=>zoomStep(2),0:()=>moveView(0,len)}[e.key];if(f&&e.target.id!="vol"){e.preventDefault();f()}});
+async function start(){
+ const info=await api().ready();steps=info.steps;images=info.images;$("#title").textContent=info.title;$("#path").textContent=info.path;
+ const g=el("div","IMAGE GALLERY");if(!images)g.append(el("small",`No images found in ${info.folder}`));$("#gallery").replaceChildren(g);
+ buildMap();paint({...info.cells,...cells});size();
+ if(images){drawGallery();setInterval(()=>{if(images>1&&!$("#saver").classList.contains("on")){slide=(slide+1)%images;drawGallery()}},8000)}}
+window.pywebview?start():addEventListener("pywebviewready",start);
+</script></body></html>
